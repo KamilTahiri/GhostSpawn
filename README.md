@@ -13,6 +13,7 @@ ghostrun [options] -- <command> [args...]
   -d, --desktop <name>   Desktop name (default: GhostRun_<pid>); an existing one is reused
   -w, --wait-all         Wait until every process in the tree has exited, not just the main one
   -s, --screenshot <png> Before the processes are killed, save all visible windows (Z-order composite) as a PNG
+  -g, --keep-gpu         With --screenshot: leave WPF hardware rendering on (see "WPF apps" below)
   -a, --allow-audio      Do not mute the command's audio (it is muted by default)
 ```
 
@@ -52,7 +53,7 @@ the default is the Release build. Their exit code is the number of failed checks
 |---|---|
 | `verify.ps1` | Notepad runs under ghostrun, no window appears on the visible desktop, the app never takes focus, exit code is 124, and no process is left |
 | `signals-test.ps1` | Ctrl+Break gives exit code 130 and leaves no process behind. A hard `TerminateProcess` of ghostrun still kills the tree |
-| `screenshot-tests.ps1` | Exact `#FFFFFF`/`#FF0000` pixels from Edge, and a MessageBox composited on top of its parent with no DPI bands |
+| `screenshot-tests.ps1` | Exact `#FFFFFF`/`#FF0000` pixels from Edge; a MessageBox composited on top of its parent with no DPI bands; a screen-wide WPF window whose 5 columns and far-left/far-right markers must all be present (WPF render switch restored afterwards); a hard-killed `--screenshot` run whose WPF switch the next run repairs |
 | `audio-test.ps1` | The wrapped app's session is muted by the `OnSessionCreated` notification, other apps are untouched, the mute is restored, and `--allow-audio` works. After a hard kill, the journal is written to `%USERPROFILE%\.ghostrun` (nothing under `%LOCALAPPDATA%`), and the leftover mute is repaired. `-MessageBoxProbe` also checks where MessageBox sounds go (this plays one Windows error sound) |
 | `cross-env\cross-env-test.ps1` | Run from inside an MSIX sandbox (an agent shell). It checks that a ghostrun inside and one outside the sandbox share the journal file and repair each other's force-kill leftovers |
 
@@ -64,8 +65,9 @@ Helpers: `check-colors.ps1` counts exact-color pixels. `check-png.ps1` checks th
 | File | Responsibility |
 |---|---|
 | `Program.cs` | Argument parsing, usage, maps exceptions to exit code 125 |
-| `GhostRunner.cs` | Orchestration: desktop → job → suspended process → assign → audio muter → resume → wait → screenshot → kill → restore audio → close. Also the console control handler, PATH/PATHEXT resolution and argument quoting |
+| `GhostRunner.cs` | Orchestration: desktop → job → suspended process → assign → audio muter → resume → wait → screenshot → kill → restore audio and WPF switch → close. Also the console control handler, PATH/PATHEXT resolution and argument quoting |
 | `Screenshot.cs` | Z-order composite of all windows on the hidden desktop, written with a small built-in PNG encoder (no NuGet) |
+| `WpfRendering.cs` | Turns WPF software rendering on for `--screenshot` runs (per-user switch, shared journal, crash repair) |
 | `AudioMuter.cs` | Mutes the job's Core Audio sessions (session-created notifications plus a safety-net poll), restores them, and keeps the crash journal |
 | `Native/Win32Desktop.cs` | `CreateDesktopW`, `CloseDesktop`, window station name, `EnumDesktopWindows` |
 | `Native/Win32JobObject.cs` | `CreateJobObjectW` + `KILL_ON_JOB_CLOSE` and `DIE_ON_UNHANDLED_EXCEPTION`, assign, terminate, active count, PID list |
@@ -87,7 +89,7 @@ Flow:
    grandchild before it is in the job. Children inherit both the job and the desktop: a process created without
    an explicit `lpDesktop` starts on its parent's desktop.
 5. Wait for the main process, the timeout or a console event. Then take the screenshot, `TerminateJobObject`, wait
-   until the job's active process count reaches 0, restore the audio mute state, close the job, and `CloseDesktop`.
+   until the job's active process count reaches 0, restore the audio mute state (and, for `--screenshot`, the WPF render switch), close the job, and `CloseDesktop`.
 
 ## Audio
 
@@ -207,6 +209,24 @@ Edge cases this handles (all reproduced while testing):
   margin. For owned or captionless windows whose border is mostly pure black, ghostrun flood-fills that black from
   the edges and treats it as transparent. Windows that do return real alpha (premultiplied) are blended. Plain GDI
   windows report alpha 0 everywhere, and those are copied as opaque.
+- **WPF apps capture blank, or only partly** (e.g. a gallery showing 2.5 of its 5 columns, with the rest missing).
+  Hardware-rendered WPF presents its Direct3D frames in a way that never reaches the window's surface on a desktop
+  that is never shown. `PrintWindow`, `BitBlt` and even the app's own window DC return white, or a stale frame
+  painted before the first Direct3D present. Window size, work area and `GetSystemMetrics` are the same as on the
+  visible desktop, so neither the app's layout nor ghostrun's cropping is at fault, and `--maximize` would not help.
+  Software-rendered WPF paints into that surface and captures exactly. WPF only has a per-user switch,
+  `HKCU\Software\Microsoft\Avalon.Graphics\DisableHWAcceleration`, which each WPF process reads when it starts
+  rendering. So for `--screenshot` runs ghostrun sets it to 1 before the command starts and puts the original back
+  after the kill:
+  - The original state goes in a journal (`%USERPROFILE%\.ghostrun\wpf-render.json`) together with the owning ghostrun PIDs.
+  - Overlapping runs share it, and the last one to finish restores the switch.
+  - A run that finds a journal whose owners are all dead (ghostrun was hard-killed) repairs the switch first.
+  - A user who already set the value to 1 is left alone.
+
+  Side effect: a WPF app *you* start while a `--screenshot` run is active also renders in software, which looks
+  the same and uses a bit more CPU. Use `--keep-gpu` to opt out.
+  With `--verbose`, a window that comes back as one flat colour gets a hint naming this cause. Other apps that
+  present their frames with Direct3D/OpenGL in the same way can show the same symptom.
 - **"Dimmed" captures** come from the app, not from ghostrun. Even with a fresh `--user-data-dir`, Edge signs in
   with the Windows account and shows a "sync" modal with a dark overlay over the page. The composite now shows that
   dialog. For color checks, use `--inprivate`.

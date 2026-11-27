@@ -71,6 +71,10 @@ internal static unsafe class Screenshot
                 if (KeyOutPopupMargin(l, px)) log?.Invoke($"screenshot: hwnd 0x{l.Window.Handle:X} frameless popup: opaque black margin treated as transparent");
                 if (IsBlank(px)) { log?.Invoke($"screenshot: hwnd 0x{l.Window.Handle:X} \"{l.Window.ClassName}\" rendered nothing, left out"); continue; }
                 rendered.Add((l, px));
+                if (log is not null && FlatColour(px, l.WindowRect.Width, l.WindowRect.Height) is { } flat)
+                    log($"screenshot: hwnd 0x{l.Window.Handle:X} \"{l.Window.ClassName}\" is one flat colour (#{flat:X6}) inside its frame. " +
+                        "If it normally shows content, it probably draws with the GPU (Direct3D/OpenGL), whose frames do not reach " +
+                        "a desktop that is never shown; WPF is switched to software rendering for --screenshot runs (unless --keep-gpu)");
                 if (log is not null)
                 {
                     int a0 = 0, aPart = 0, aFull = 0, black0 = 0;
@@ -230,6 +234,23 @@ internal static unsafe class Screenshot
             if ((px[i] | px[i + 1] | px[i + 2]) != 0) return false;
         return true;
     }
+    /// <summary>
+    /// The colour of the window's inner area (the middle 80%, past any title bar) if every sampled pixel has it, else null.
+    /// A legitimately plain window looks the same, so this only feeds a --verbose hint.
+    /// </summary>
+    private static int? FlatColour(byte[] px, int w, int h)
+    {
+        if (w < 40 || h < 80) return null;
+        int first = -1;
+        for (int y = h / 10 + 40; y < h - h / 10; y += 3)
+            for (int x = w / 10; x < w - w / 10; x += 3)
+            {
+                int i = (y * w + x) * 4, c = px[i + 2] << 16 | px[i + 1] << 8 | px[i];
+                if (first < 0) first = c; else if (c != first) return null;
+            }
+        return first < 0 ? null : first;
+    }
+
     /// <summary>Renders a window to BGRA at the size of its physical window rect.</summary>
     private static byte[] Render(nint hwnd, RECT physical)
     {

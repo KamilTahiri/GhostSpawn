@@ -15,8 +15,11 @@ const string Usage = """
       -d, --desktop <name>   Desktop name (default: GhostRun_<pid>); an existing one is reused
       -w, --wait-all         Keep running until every process in the tree has exited,
                              not just the main one (e.g. for `cmd /c start app.exe`)
-      -s, --screenshot <png> Before the processes are killed, save the largest visible
-                             window on the hidden desktop as a PNG
+      -s, --screenshot <png> Before the processes are killed, save the hidden desktop as a PNG
+                             (all visible windows, composited in Z-order). WPF apps are
+                             switched to software rendering for the run, because their
+                             GPU frames never reach a hidden desktop (blank/partial capture)
+      -g, --keep-gpu         With --screenshot: leave WPF hardware rendering alone
       -a, --allow-audio      Do not mute the command's audio (muted by default; the original
                              mute state of each app is restored when ghostrun exits)
       -h, --help             Show this help
@@ -34,7 +37,7 @@ const string Usage = """
 
 string? desktop = null, screenshot = null;
 TimeSpan? timeout = null;
-bool verbose = false, waitAll = false, allowAudio = false;
+bool verbose = false, waitAll = false, allowAudio = false, keepGpu = false;
 List<string>? command = null;
 
 for (int i = 0; i < args.Length; i++)
@@ -54,6 +57,9 @@ for (int i = 0; i < args.Length; i++)
             break;
         case "-a" or "--allow-audio":
             allowAudio = true;
+            break;
+        case "-g" or "--keep-gpu":
+            keepGpu = true;
             break;
         case "-w" or "--wait-all":
             waitAll = true;
@@ -83,7 +89,7 @@ if (command is null || command.Count == 0) return Fail("no command given");
 
 try
 {
-    return new GhostRunner(new GhostRunOptions(command, desktop, timeout, waitAll, verbose, screenshot, allowAudio)).Run();
+    return new GhostRunner(new GhostRunOptions(command, desktop, timeout, waitAll, verbose, screenshot, allowAudio, keepGpu)).Run();
 }
 catch (Win32Exception ex)
 {

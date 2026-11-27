@@ -13,7 +13,8 @@ internal sealed record GhostRunOptions(
     bool WaitAll,
     bool Verbose,
     string? ScreenshotPath = null,
-    bool AllowAudio = false);
+    bool AllowAudio = false,
+    bool KeepGpu = false);
 
 /// <summary>
 /// Runs a command on a private, never-switched-to desktop inside a kill-on-close Job Object.
@@ -36,6 +37,7 @@ internal sealed unsafe class GhostRunner
     private JobObject? _job;
     private SuspendedProcess? _process;
     private AudioMuter? _audio;
+    private bool _wpfSoftware;
     private bool _cleanedUp;
 
     public GhostRunner(GhostRunOptions options) => _options = options;
@@ -51,6 +53,10 @@ internal sealed unsafe class GhostRunner
         Win32Error.ThrowIfFalse(Win32Process.SetConsoleCtrlHandler(&OnConsoleCtrl, true), "SetConsoleCtrlHandler(add)");
         try
         {
+            WpfRendering.RepairIfOrphaned(_options.Verbose ? Log : null);
+            if (_options.ScreenshotPath is not null && !_options.KeepGpu)
+                _wpfSoftware = WpfRendering.Acquire(_options.Verbose ? Log : null); // before the command can start a WPF renderer
+
             string desktopName = _options.DesktopName ?? $"GhostRun_{Environment.ProcessId}";
             _desktop = HiddenDesktop.Create(desktopName);
             Log($"CreateDesktopW(\"{desktopName}\", GENERIC_ALL) -> 0x{_desktop.DangerousHandle:X} ({_desktop.FullName})");
@@ -92,6 +98,13 @@ internal sealed unsafe class GhostRunner
             Win32Process.SetConsoleCtrlHandler(&OnConsoleCtrl, false);
             s_current = null;
         }
+    }
+
+    private void ReleaseWpf()
+    {
+        if (!_wpfSoftware) return;
+        _wpfSoftware = false;
+        WpfRendering.Release(_options.Verbose ? Log : null);
     }
 
     private int Wait()
@@ -180,6 +193,7 @@ internal sealed unsafe class GhostRunner
                     Log("job handle closed");
                 }
                 _process?.Dispose();
+                ReleaseWpf(); // after the kill, and also when the run failed before the job existed
 
                 if (_desktop is not null)
                 {
@@ -193,6 +207,7 @@ internal sealed unsafe class GhostRunner
                 // Last resort: closing the job handle still kills the tree (KILL_ON_JOB_CLOSE).
                 try { _job?.Terminate(1); } catch { }
                 try { _audio?.RestoreAndStop(); } catch { }
+                try { ReleaseWpf(); } catch { }
                 _job?.Dispose();
                 _desktop?.Dispose();
             }

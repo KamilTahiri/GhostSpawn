@@ -2,6 +2,8 @@
 #  1. Colour accuracy: Edge (temp profile, InPrivate) shows a #FFFFFF page with a #FF0000 square;
 #     the PNG must contain both colours exactly (no dimming, no alpha darkening).
 #  2. Popups: a #0000FF WinForms window with an owned MessageBox; the dialog must be composited on top.
+#  3. Wide WPF window (5 columns, edge markers): nothing cropped or blank, WPF render switch restored.
+#  4. Hard-killed --screenshot run: the next ghostrun run restores the WPF render switch.
 param(
     [string]$Exe = "$PSScriptRoot\..\GhostRun\bin\Release\net10.0\win-x64\ghostrun.exe",
     [switch]$KeepImages
@@ -53,6 +55,45 @@ if (Test-Path $png) {
         Check ($r.B -eq 255 -and $b.B -eq 255) 'popup: parent fills the canvas (no DPI black bands)'
     }
     finally { $bmp.Dispose() }
+}
+
+# --- 3. wide WPF window: every column and both edge markers -------------------------------------
+# Hardware-rendered WPF never reaches a hidden desktop (blank or partial capture, e.g. 2.5 of 5 gallery columns);
+# ghostrun switches WPF to software rendering for --screenshot runs and must put the per-user switch back.
+$wpfKey = 'HKCU:\Software\Microsoft\Avalon.Graphics'
+function WpfSwitch { (Get-ItemProperty $wpfKey -ErrorAction SilentlyContinue).DisableHWAcceleration }
+$wpfJournal = Join-Path $env:USERPROFILE '.ghostrun\wpf-render.json'
+$wpfBefore = WpfSwitch
+$wide = "$PSScriptRoot\fixtures\wide-wpf.ps1"
+$png = Join-Path $work 'wide.png'
+$log = & $Exe --verbose --timeout 6 --screenshot $png -- powershell -NoProfile -ExecutionPolicy Bypass -File $wide 2>&1 | ForEach-Object { "$_" }
+$log | Where-Object { $_ -match 'wpf:|composited' } | ForEach-Object { "  $_" }
+if (Test-Path $png) {
+    & "$PSScriptRoot\check-colors.ps1" -Path $png -Colors '00FF00', 'FF0000', '0000FF', 'FFFF00', '00FFFF', 'FF8000', 'FF00FF' | ForEach-Object { "  $_" }
+    Check ($LASTEXITCODE -eq 0) 'wide: left marker, all 5 columns and right marker present with exact colours'
+    $bmp = [Drawing.Bitmap]::new($png)
+    try {
+        $y = [int]($bmp.Height / 2)
+        $l = $bmp.GetPixel(15, $y); $r = $bmp.GetPixel($bmp.Width - 15, $y)
+        Check ($l.R -eq 0 -and $l.G -eq 255 -and $l.B -eq 0) "wide: far-left marker at the left edge of the image ($($l.R),$($l.G),$($l.B))"
+        Check ($r.R -eq 255 -and $r.G -eq 0 -and $r.B -eq 255) "wide: far-right marker at the right edge of the image ($($r.R),$($r.G),$($r.B)), width $($bmp.Width)"
+    }
+    finally { $bmp.Dispose() }
+}
+else { Check $false 'wide: PNG written' }
+Check ((WpfSwitch) -eq $wpfBefore -and -not (Test-Path $wpfJournal)) "wide: WPF render switch restored ('$(WpfSwitch)', was '$wpfBefore') and no journal left"
+
+# --- 4. ghostrun hard-killed during a --screenshot run: the next run repairs the switch -------------
+if ($wpfBefore -eq 1) { 'SKIP wpf repair: DisableHWAcceleration is already 1 for this user (ghostrun leaves it alone)' }
+else {
+    $g = Start-Process $Exe -ArgumentList @('-t', '30', '-s', "`"$work\killed.png`"", '--', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$wide`"") -NoNewWindow -PassThru -RedirectStandardError "$work\k.err" -RedirectStandardOutput "$work\k.out"
+    for ($i = 0; $i -lt 50 -and (WpfSwitch) -ne 1; $i++) { Start-Sleep -Milliseconds 100 }
+    Check ((WpfSwitch) -eq 1) 'wpf repair: switch set while the --screenshot run is active'
+    Stop-Process -Id $g.Id -Force; Start-Sleep -Milliseconds 500
+    Check ((WpfSwitch) -eq 1 -and (Test-Path $wpfJournal)) 'wpf repair: after TerminateProcess(ghostrun) the switch is still set and the journal exists'
+    $log = & $Exe --verbose --timeout 2 -- cmd /c exit 0 2>&1 | ForEach-Object { "$_" }
+    $log | Where-Object { $_ -match 'wpf:' } | ForEach-Object { "  $_" }
+    Check ((WpfSwitch) -eq $wpfBefore -and -not (Test-Path $wpfJournal)) "wpf repair: next ghostrun run restored the switch ('$(WpfSwitch)') and removed the journal"
 }
 
 if ($KeepImages) { "images kept in $work" } else { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }
