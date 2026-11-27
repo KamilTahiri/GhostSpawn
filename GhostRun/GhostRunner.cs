@@ -1,0 +1,336 @@
+﻿using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
+using GhostRun.Native;
+
+namespace GhostRun;
+
+internal sealed record GhostRunOptions(
+    IReadOnlyList<string> Command,
+    string? DesktopName,
+    TimeSpan? Timeout,
+    bool WaitAll,
+    bool Verbose,
+    string? ScreenshotPath = null,
+    bool AllowAudio = false);
+
+/// <summary>
+/// Runs a command on a private, never-switched-to desktop inside a kill-on-close Job Object.
+/// Exit code: the child's exit code; 124 on --timeout; 130 on Ctrl+C / Ctrl+Break / console close.
+/// </summary>
+internal sealed unsafe class GhostRunner
+{
+    public const int ExitTimeout = 124;
+    public const int ExitInterrupted = 130;
+
+    private static GhostRunner? s_current;
+
+    private readonly GhostRunOptions _options;
+    private readonly ManualResetEvent _cancel = new(false);
+    private readonly ManualResetEvent _cleanupDone = new(false);
+    private readonly object _cleanupLock = new();
+    private volatile string? _cancelReason;
+
+    private HiddenDesktop? _desktop;
+    private JobObject? _job;
+    private SuspendedProcess? _process;
+    private AudioMuter? _audio;
+    private bool _cleanedUp;
+
+    public GhostRunner(GhostRunOptions options) => _options = options;
+
+    private void Log(string message)
+    {
+        if (_options.Verbose) Console.Error.WriteLine($"[ghostrun] {message}");
+    }
+
+    public int Run()
+    {
+        s_current = this;
+        Win32Error.ThrowIfFalse(Win32Process.SetConsoleCtrlHandler(&OnConsoleCtrl, true), "SetConsoleCtrlHandler(add)");
+        try
+        {
+            string desktopName = _options.DesktopName ?? $"GhostRun_{Environment.ProcessId}";
+            _desktop = HiddenDesktop.Create(desktopName);
+            Log($"CreateDesktopW(\"{desktopName}\", GENERIC_ALL) -> 0x{_desktop.DangerousHandle:X} ({_desktop.FullName})");
+
+            _job = JobObject.CreateKillOnClose();
+            Log($"CreateJobObjectW -> 0x{_job.DangerousHandle:X} (KILL_ON_JOB_CLOSE | DIE_ON_UNHANDLED_EXCEPTION)");
+
+            var (app, commandLine) = CommandLineBuilder.Build(_options.Command);
+            Log($"command line: {commandLine}" + (app is null ? "" : $"  [image: {app}]"));
+
+            _process = SuspendedProcess.Start(app, commandLine, _desktop.FullName, _options.Verbose ? Log : null);
+            try
+            {
+                _job.Assign(_process.ProcessHandle);
+            }
+            catch
+            {
+                _process.Kill(1); // never leave an unjobbed, suspended process behind
+                throw;
+            }
+            Log($"AssignProcessToJobObject(pid {_process.ProcessId}) ok");
+            if (!_options.AllowAudio)
+            {
+                // Started before the process runs, so its first audio session is caught within one poll.
+                _audio = new AudioMuter(_job, _options.Verbose ? Log : null);
+                _audio.Start();
+                Log("audio: muting sessions of processes in the job (--allow-audio to disable)");
+            }
+            _process.Resume();
+            Log("ResumeThread ok");
+
+            int exitCode = Wait();
+            Log($"exit code {exitCode}");
+            return exitCode;
+        }
+        finally
+        {
+            Cleanup();
+            Win32Process.SetConsoleCtrlHandler(&OnConsoleCtrl, false);
+            s_current = null;
+        }
+    }
+
+    private int Wait()
+    {
+        var deadline = _options.Timeout is { } t ? Stopwatch.GetTimestamp() + (long)(t.TotalSeconds * Stopwatch.Frequency) : (long?)null;
+
+        uint Remaining()
+        {
+            if (deadline is null) return Win32Process.INFINITE;
+            long left = deadline.Value - Stopwatch.GetTimestamp();
+            return left <= 0 ? 0 : (uint)Math.Min(left * 1000 / Stopwatch.Frequency, Win32Process.INFINITE - 1);
+        }
+
+        nint* handles = stackalloc nint[2];
+        handles[0] = _process!.ProcessHandle;
+        handles[1] = _cancel.SafeWaitHandle.DangerousGetHandle();
+
+        uint result = Win32Process.WaitForMultipleObjects(2, handles, false, Remaining());
+        switch (result)
+        {
+            case Win32Process.WAIT_OBJECT_0:
+                break;
+            case Win32Process.WAIT_OBJECT_0 + 1:
+                Log($"{_cancelReason ?? "cancel"} received, terminating job");
+                return ExitInterrupted;
+            case Win32Process.WAIT_TIMEOUT:
+                Log($"timeout after {_options.Timeout!.Value.TotalSeconds:0.###}s, terminating job");
+                return ExitTimeout;
+            default:
+                throw Win32Error.Last("WaitForMultipleObjects");
+        }
+
+        int exitCode = unchecked((int)_process.ExitCode);
+        Log($"main process {_process.ProcessId} exited with {exitCode}");
+
+        if (_options.WaitAll)
+        {
+            // Wait for the rest of the tree (e.g. `cmd /c start app.exe` exits at once, the app stays).
+            uint active;
+            while ((active = _job!.ActiveProcesses) > 0)
+            {
+                uint slice = Math.Min(Remaining(), 100);
+                if (deadline is not null && slice == 0)
+                {
+                    Log($"timeout with {active} process(es) still in the job, terminating job");
+                    return ExitTimeout;
+                }
+                if (_cancel.WaitOne((int)slice))
+                {
+                    Log($"{_cancelReason ?? "cancel"} received, terminating job");
+                    return ExitInterrupted;
+                }
+            }
+            Log("--wait-all: job is empty");
+        }
+        return exitCode;
+    }
+
+    /// <summary>Kill the job, wait for it to drain, close job + desktop. Idempotent, thread-safe.</summary>
+    private void Cleanup()
+    {
+        lock (_cleanupLock)
+        {
+            if (_cleanedUp) return;
+            _cleanedUp = true;
+            try
+            {
+                if (_job is not null && !_job.IsClosed)
+                {
+                    uint active = SafeActive(_job);
+                    if (_options.Verbose && _desktop is not null && active > 0) LogWindows(_desktop);
+                    if (_options.ScreenshotPath is { } shot && _desktop is not null) TakeScreenshot(_desktop, shot, active);
+                    if (active > 0)
+                    {
+                        _job.Terminate(1);
+                        Log($"TerminateJobObject: killing {active} process(es)");
+                        // Termination is asynchronous; wait until the processes are really gone so the
+                        // desktop has no users left when we close it.
+                        var sw = Stopwatch.StartNew();
+                        while (SafeActive(_job) > 0 && sw.ElapsedMilliseconds < 5000) Thread.Sleep(10);
+                        Log($"job drained in {sw.ElapsedMilliseconds} ms, {SafeActive(_job)} process(es) left");
+                    }
+                    // After the kill: restoring the original mute state cannot let any sound through now.
+                    _audio?.RestoreAndStop();
+                    _job.Dispose();
+                    Log("job handle closed");
+                }
+                _process?.Dispose();
+
+                if (_desktop is not null)
+                {
+                    bool ok = _desktop.Close(out int err);
+                    Log(ok ? $"CloseDesktop(\"{_desktop.Name}\") ok" : $"CloseDesktop(\"{_desktop.Name}\") failed: error {err}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"ghostrun: cleanup error: {ex.Message}");
+                // Last resort: closing the job handle still kills the tree (KILL_ON_JOB_CLOSE).
+                try { _job?.Terminate(1); } catch { }
+                try { _audio?.RestoreAndStop(); } catch { }
+                _job?.Dispose();
+                _desktop?.Dispose();
+            }
+            finally
+            {
+                _cleanupDone.Set();
+            }
+        }
+    }
+
+    /// <summary>Capture before the job is killed. A failed capture is reported but never changes the exit code.</summary>
+    private void TakeScreenshot(HiddenDesktop desktop, string path, uint activeProcesses)
+    {
+        try
+        {
+            var r = Screenshot.Capture(desktop, path, _options.Verbose ? Log : null);
+            Log($"screenshot saved: {Path.GetFullPath(path)} ({r.Width}x{r.Height}, {r.Windows} window(s), top: \"{r.TopTitle}\")");
+        }
+        catch (Exception ex)
+        {
+            string hint = activeProcesses == 0 ? " (every process had already exited; try --wait-all or --timeout)" : "";
+            Console.Error.WriteLine($"ghostrun: screenshot failed: {ex.Message}{hint}");
+        }
+    }
+
+    private static uint SafeActive(JobObject job)
+    {
+        try { return job.ActiveProcesses; } catch { return 0; }
+    }
+
+    private void LogWindows(HiddenDesktop desktop)
+    {
+        try
+        {
+            var windows = desktop.EnumerateWindows();
+            Log($"{windows.Count} top-level window(s) on {desktop.FullName}:");
+            foreach (var w in windows.Where(w => w.Visible || w.Title.Length > 0))
+                Log($"  hwnd 0x{w.Handle:X} pid {w.ProcessId} visible={w.Visible} class=\"{w.ClassName}\" title=\"{w.Title}\"");
+        }
+        catch (Exception ex)
+        {
+            Log($"window enumeration failed: {ex.Message}");
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static int OnConsoleCtrl(uint ctrlType)
+    {
+        GhostRunner? runner = s_current;
+        if (runner is null) return 0;
+
+        runner._cancelReason = ctrlType switch
+        {
+            Win32Process.CTRL_C_EVENT => "Ctrl+C",
+            Win32Process.CTRL_BREAK_EVENT => "Ctrl+Break",
+            Win32Process.CTRL_CLOSE_EVENT => "console close",
+            Win32Process.CTRL_LOGOFF_EVENT => "logoff",
+            Win32Process.CTRL_SHUTDOWN_EVENT => "shutdown",
+            _ => $"console event {ctrlType}",
+        };
+        runner._cancel.Set();
+
+        if (ctrlType is Win32Process.CTRL_CLOSE_EVENT or Win32Process.CTRL_LOGOFF_EVENT or Win32Process.CTRL_SHUTDOWN_EVENT)
+        {
+            // Windows kills this process as soon as the handler returns (or after ~5 s), so the cleanup
+            // has to finish here. The main thread does it; if it is stuck, do it ourselves.
+            if (!runner._cleanupDone.WaitOne(3000)) runner.Cleanup();
+        }
+        return 1; // handled: keep running so the main thread can clean up
+    }
+}
+
+internal static class CommandLineBuilder
+{
+    /// <summary>
+    /// Resolves the program via PATH/PATHEXT (CreateProcessW itself only appends ".exe") and quotes
+    /// arguments per the MSVCRT/CommandLineToArgvW rules. Batch files are run through cmd.exe, since
+    /// CreateProcessW cannot start them directly in a documented way.
+    /// </summary>
+    public static (string? Application, string CommandLine) Build(IReadOnlyList<string> command)
+    {
+        string program = command[0];
+        string? resolved = Resolve(program);
+        IEnumerable<string> rest = command.Skip(1);
+
+        string ext = Path.GetExtension(resolved ?? program).ToLowerInvariant();
+        if (ext is ".cmd" or ".bat")
+        {
+            string comspec = Environment.GetEnvironmentVariable("ComSpec") is { Length: > 0 } c
+                ? c : Path.Combine(Environment.SystemDirectory, "cmd.exe");
+            string inner = string.Join(' ', new[] { Quote(resolved ?? program) }.Concat(rest.Select(Quote)));
+            // /s strips exactly the outer quotes, so the inner command line is passed through verbatim.
+            return (comspec, $"{Quote(comspec)} /d /s /c \"{inner}\"");
+        }
+
+        string cmdLine = string.Join(' ', new[] { Quote(resolved ?? program) }.Concat(rest.Select(Quote)));
+        return (resolved, cmdLine);
+    }
+
+    private static string? Resolve(string program)
+    {
+        var exts = (Environment.GetEnvironmentVariable("PATHEXT") ?? ".COM;.EXE;.BAT;.CMD")
+            .Split(';', StringSplitOptions.RemoveEmptyEntries);
+
+        IEnumerable<string> Candidates(string basePath) =>
+            (Path.HasExtension(basePath) ? new[] { basePath } : Array.Empty<string>())
+            .Concat(exts.Select(e => basePath + e));
+
+        if (program.Contains('\\') || program.Contains('/') || Path.IsPathRooted(program))
+            return Candidates(program).Where(File.Exists).Select(Path.GetFullPath).FirstOrDefault();
+
+        var dirs = (Environment.GetEnvironmentVariable("PATH") ?? "")
+            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(d => d.Trim('"'));
+        foreach (string dir in dirs)
+        {
+            string? hit;
+            try { hit = Candidates(Path.Combine(dir, program)).FirstOrDefault(File.Exists); }
+            catch (ArgumentException) { continue; } // malformed PATH entry
+            if (hit is not null) return Path.GetFullPath(hit);
+        }
+        return null; // let CreateProcessW try (and report the error)
+    }
+
+    public static string Quote(string arg)
+    {
+        if (arg.Length > 0 && arg.IndexOfAny(new[] { ' ', '\t', '\n', '\v', '"' }) < 0) return arg;
+
+        var sb = new StringBuilder(arg.Length + 2).Append('"');
+        for (int i = 0; i < arg.Length; i++)
+        {
+            int backslashes = 0;
+            while (i < arg.Length && arg[i] == '\\') { backslashes++; i++; }
+
+            if (i == arg.Length) { sb.Append('\\', backslashes * 2); break; }
+            if (arg[i] == '"') sb.Append('\\', backslashes * 2 + 1).Append('"');
+            else sb.Append('\\', backslashes).Append(arg[i]);
+        }
+        return sb.Append('"').ToString();
+    }
+}
