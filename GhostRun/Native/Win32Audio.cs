@@ -25,7 +25,7 @@ internal static partial class Win32Audio
     [LibraryImport("ole32.dll")]
     public static partial int CoCreateInstance(in Guid rclsid, nint pUnkOuter, uint dwClsContext, in Guid riid, out nint ppv);
 
-    private static readonly StrategyBasedComWrappers Wrappers = new();
+    public static readonly StrategyBasedComWrappers Wrappers = new();
 
     /// <summary>Wraps a raw interface pointer (and releases the caller's reference).</summary>
     public static T Wrap<T>(nint ptr) where T : class
@@ -33,6 +33,10 @@ internal static partial class Win32Audio
         try { return (T)Wrappers.GetOrCreateObjectForComInstance(ptr, CreateObjectFlags.UniqueInstance); }
         finally { Marshal.Release(ptr); }
     }
+
+    /// <summary>Wraps a borrowed interface pointer (callback argument): the wrapper takes its own reference.</summary>
+    public static T WrapBorrowed<T>(nint ptr) where T : class =>
+        (T)Wrappers.GetOrCreateObjectForComInstance(ptr, CreateObjectFlags.UniqueInstance);
 
     /// <summary>Reads and frees a CoTaskMem-allocated LPWSTR.</summary>
     public static string? TakeString(nint p)
@@ -110,6 +114,17 @@ internal partial interface IAudioSessionControl2
     /// <summary>S_OK (0) = the shared System Sounds session, S_FALSE (1) = not.</summary>
     [PreserveSig] int IsSystemSoundsSession();
     [PreserveSig] int SetDuckingPreference(int optOut);
+}
+
+/// <summary>
+/// Callback the session manager invokes when any process creates a new audio session on that endpoint.
+/// Implemented by ghostrun (see AudioMuter.SessionCreatedSink); <paramref name="newSession"/> is a borrowed
+/// IAudioSessionControl pointer.
+/// </summary>
+[GeneratedComInterface, Guid("641DD20B-4D41-49CC-ABA3-174B9477BB08")]
+internal partial interface IAudioSessionNotification
+{
+    [PreserveSig] int OnSessionCreated(nint newSession);
 }
 
 [GeneratedComInterface, Guid("87CE5498-68D6-44E5-9215-6DA47EF883D8")]

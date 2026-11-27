@@ -1,0 +1,25 @@
+# Runs OUTSIDE the MSIX sandbox (started by explorer through a shortcut, see cross-env-test.ps1).
+# 1. Reports which marker files created inside the sandbox it can see.
+# 2. Repairs the mute that the inside side left behind (journal written inside), with a normal ghostrun run.
+# 3. Leaves its own leftover: starts ghostrun and force-kills it, for the inside side to repair.
+param([string]$Id, [string]$Root, [string]$Exe, [string]$Out)
+$ErrorActionPreference = 'Continue'
+$journal = Join-Path $env:USERPROFILE '.ghostrun\audio-journal.json'
+$fixture = Join-Path $Root 'tests\fixtures\play-silence.ps1'
+$r = [Collections.Generic.List[string]]::new()
+$r.Add("outsidePid=$PID")
+$r.Add("seesInsideProfileMarker=$(Test-Path (Join-Path $env:USERPROFILE ".ghostrun\probe-$Id-inside.txt"))")
+$r.Add("seesInsideLocalAppDataMarker=$(Test-Path (Join-Path $env:LOCALAPPDATA "GhostRunProbe-$Id\inside.txt"))")
+$r.Add("journalBeforeRepair=$(if (Test-Path $journal) { (Get-Content $journal -Raw) -replace '\s+', ' ' } else { '<none>' })")
+
+& $Exe -v -t 3 -- powershell -NoProfile -ExecutionPolicy Bypass -File $fixture -Seconds 6 2>&1 |
+    ForEach-Object { "$_" } | Where-Object { $_ -match 'audio: (muted|restored)' } | ForEach-Object { $r.Add("repairLog=$_") }
+$r.Add("journalAfterRepair=$(Test-Path $journal)")
+
+$p = Start-Process $Exe -ArgumentList @('-t', '20', '--', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$fixture`"", '-Seconds', '20') -WindowStyle Hidden -PassThru
+Start-Sleep -Milliseconds 2500
+Stop-Process -Id $p.Id -Force
+Start-Sleep -Milliseconds 500
+$r.Add("journalAfterOutsideKill=$(if (Test-Path $journal) { (Get-Content $journal -Raw) -replace '\s+', ' ' } else { '<none>' })")
+
+Set-Content -Path $Out -Value $r -Encoding utf8

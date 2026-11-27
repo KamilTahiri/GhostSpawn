@@ -40,7 +40,9 @@ Check ($m.Count -gt 0 -and -not ($m -contains $false)) "default: session of wrap
 $changed = @(Sessions | Where-Object { $othersBefore.ContainsKey("$($_.Pid)|$($_.Device)") -and $othersBefore["$($_.Pid)|$($_.Device)"] -ne $_.Muted })
 Check ($changed.Count -eq 0) "default: sessions of other apps unchanged ($($othersBefore.Count) checked)"
 $g.WaitForExit()
-Get-Content "$tmp\1.txt" | Where-Object { $_ -match 'audio:' } | ForEach-Object { "  $_" }
+$log1 = @(Get-Content "$tmp\1.txt")
+$log1 | Where-Object { $_ -match 'audio:' } | ForEach-Object { "  $_" }
+Check (@($log1 | Where-Object { $_ -match "muted session of pid $child .* via notification" }).Count -gt 0) "default: session was muted by the OnSessionCreated notification, not by polling"
 $after = Normal-Run-Muted
 Check ($after.Count -gt 0 -and -not ($after -contains $true)) "default: next normal powershell.exe is NOT muted (mute restored, $($after -join ','))"
 
@@ -55,12 +57,21 @@ $g.WaitForExit()
 $g = Start-Ghost @('-v', '-t', '20') "$tmp\3.txt"; $child = ChildPid "$tmp\3.txt"
 Start-Sleep -Milliseconds 2000
 Stop-Process -Id $g.Id -Force; Start-Sleep -Milliseconds 800
+$journal = Join-Path $env:USERPROFILE '.ghostrun\audio-journal.json'
+$entries = if (Test-Path $journal) { @((Get-Content $journal -Raw | ConvertFrom-Json).apps) } else { @() }
+Check (@($entries | Where-Object { $_ -match 'powershell\.exe' }).Count -gt 0) "hard kill: journal entry for powershell.exe written to $journal"
+# Resolve the (wildcard) folders first: Get-ChildItem -Recurse on a wildcard that matches nothing makes
+# Windows PowerShell walk the whole Packages tree looking for that name.
+$stray = @(Get-Item "$env:LOCALAPPDATA\GhostRun", "$env:LOCALAPPDATA\Packages\*\LocalCache\Local\GhostRun" -ErrorAction SilentlyContinue |
+    ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Recurse -File -ErrorAction SilentlyContinue })
+Check ($stray.Count -eq 0) "hard kill: no journal under %LOCALAPPDATA% (real or MSIX-redirected): $($stray.FullName -join ', ')"
 $stuck = Normal-Run-Muted
 "  after TerminateProcess(ghostrun), a normal powershell.exe starts muted: $($stuck -join ',') (expected: the mute persisted)"
 $g = Start-Ghost @('-v', '-t', '3') "$tmp\4.txt"; $null = ChildPid "$tmp\4.txt"; $g.WaitForExit()
 Get-Content "$tmp\4.txt" | Where-Object { $_ -match 'audio: muted' } | ForEach-Object { "  $_" }
 $healed = Normal-Run-Muted
 Check ($healed.Count -gt 0 -and -not ($healed -contains $true)) "hard kill: next ghostrun run repaired the leftover mute ($($healed -join ','))"
+Check (-not (Test-Path $journal)) "hard kill: journal emptied (file removed) after the repair"
 
 # --- 4. MessageBox sound routing (optional, audible) --------------------------------------------------
 if ($MessageBoxProbe) {

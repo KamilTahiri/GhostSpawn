@@ -53,7 +53,8 @@ the default is the Release build. Their exit code is the number of failed checks
 | `verify.ps1` | Notepad runs under ghostrun, no window appears on the visible desktop, the app never takes focus, exit code is 124, and no process is left |
 | `signals-test.ps1` | Ctrl+Break gives exit code 130 and leaves no process behind. A hard `TerminateProcess` of ghostrun still kills the tree |
 | `screenshot-tests.ps1` | Exact `#FFFFFF`/`#FF0000` pixels from Edge, and a MessageBox composited on top of its parent with no DPI bands |
-| `audio-test.ps1` | The wrapped app's session is muted, other apps are untouched, the mute is restored, `--allow-audio` works, and a leftover mute after a hard kill is repaired. `-MessageBoxProbe` also checks where MessageBox sounds go (this plays one Windows error sound) |
+| `audio-test.ps1` | The wrapped app's session is muted by the `OnSessionCreated` notification, other apps are untouched, the mute is restored, and `--allow-audio` works. After a hard kill, the journal is written to `%USERPROFILE%\.ghostrun` (nothing under `%LOCALAPPDATA%`), and the leftover mute is repaired. `-MessageBoxProbe` also checks where MessageBox sounds go (this plays one Windows error sound) |
+| `cross-env\cross-env-test.ps1` | Run from inside an MSIX sandbox (an agent shell). It checks that a ghostrun inside and one outside the sandbox share the journal file and repair each other's force-kill leftovers |
 
 Helpers: `check-colors.ps1` counts exact-color pixels. `check-png.ps1` checks that a PNG decodes and is not blank.
 `AudioSessions.cs` lists Core Audio sessions. `fixtures\` contains a popup window and a silent audio player.
@@ -65,7 +66,7 @@ Helpers: `check-colors.ps1` counts exact-color pixels. `check-png.ps1` checks th
 | `Program.cs` | Argument parsing, usage, maps exceptions to exit code 125 |
 | `GhostRunner.cs` | Orchestration: desktop → job → suspended process → assign → audio muter → resume → wait → screenshot → kill → restore audio → close. Also the console control handler, PATH/PATHEXT resolution and argument quoting |
 | `Screenshot.cs` | Z-order composite of all windows on the hidden desktop, written with a small built-in PNG encoder (no NuGet) |
-| `AudioMuter.cs` | Mutes the job's Core Audio sessions, restores them, and keeps the crash journal |
+| `AudioMuter.cs` | Mutes the job's Core Audio sessions (session-created notifications plus a safety-net poll), restores them, and keeps the crash journal |
 | `Native/Win32Desktop.cs` | `CreateDesktopW`, `CloseDesktop`, window station name, `EnumDesktopWindows` |
 | `Native/Win32JobObject.cs` | `CreateJobObjectW` + `KILL_ON_JOB_CLOSE` and `DIE_ON_UNHANDLED_EXCEPTION`, assign, terminate, active count, PID list |
 | `Native/Win32Process.cs` | `CreateProcessW` with `STARTUPINFOEX`, `lpDesktop`, `STARTF_USESTDHANDLES`, handle allowlist, `CREATE_SUSPENDED` |
@@ -91,18 +92,31 @@ Flow:
 ## Audio
 
 By default, ghostrun mutes every Core Audio session (WASAPI `IAudioSessionManager2` → `ISimpleAudioVolume`) whose
-process is in ghostrun's job, on every active playback device. A background thread polls every 50 ms against the
-job's PID list (`JobObjectBasicProcessIdList`). Audio from other apps is never touched; `--allow-audio` turns
-muting off.
+process is in ghostrun's job, on every active playback device. Audio from other apps is never touched;
+`--allow-audio` turns muting off.
+
+Muting is event-driven:
+
+1. Before the command is resumed, an audio thread (MTA) calls `GetSessionEnumerator` on each active playback
+   endpoint. This mutes any session a job process already has, and it is also a prerequisite: without it,
+   `RegisterSessionNotification` never delivers anything.
+2. It then registers ghostrun's `IAudioSessionNotification` (a `[GeneratedComClass]`). When a job process creates
+   a session, `OnSessionCreated` checks the session's PID against the job's PID list
+   (`JobObjectBasicProcessIdList`) and calls `SetMute` right away. All bookkeeping, including journal I/O,
+   happens after the mute. Measured: 1–2.5 ms from the callback to the completed `SetMute`, and in every run the
+   app had not started its stream yet. The app was muted before it played anything.
+3. A 500 ms safety-net poll re-enumerates sessions and picks up playback devices that appear later.
+4. On shutdown, ghostrun calls `UnregisterSessionNotification` on every endpoint, releases its COM reference, and
+   then restores the mute state as described below.
 
 What is muted and what is not:
 
 | Sound source | Muted? |
 |---|---|
-| Audio the app or its child processes play themselves (browser tabs, media players, games, `SoundPlayer`, WASAPI/XAudio2/DirectSound) | Yes, within one 50 ms poll of the session appearing |
+| Audio the app or its child processes play themselves (browser tabs, media players, games, `SoundPlayer`, WASAPI/XAudio2/DirectSound) | Yes, from the moment the session is created, before the stream starts |
 | `MessageBox` / `MessageBeep` / system event sounds | **No.** Windows plays them through the shared **System Sounds** session, which belongs to no single process (`IsSystemSoundsSession`). Muting it would silence every app's system sounds, so ghostrun leaves it alone. Measured: a MessageBox under ghostrun created no session of its own, and the System Sounds peak reached 0.285 |
 | Audio played on the app's behalf by another process outside the job (for example a sound sent to an external service) | No |
-| A sound that starts within the first few milliseconds of a brand-new session | It can be audible briefly, before the next poll mutes it |
+| A session the notification misses (for example, one on a playback device plugged in mid-run) | Within the 500 ms safety-net poll |
 
 **Why ghostrun restores the original mute state:** Windows' volume mixer remembers mute per application. It was
 verified that after a session of `powershell.exe` is muted, the next normal `powershell.exe` also starts muted,
@@ -111,12 +125,19 @@ whether the first one exited or was killed. ghostrun therefore:
 - records each session's original mute state;
 - restores it after the processes have been killed. Setting the mute on the expired session still updates the
   remembered value, and since nothing is playing any more, no sound can leak;
-- keeps a journal (`%LOCALAPPDATA%\GhostRun\audio-restore.txt`) of apps that are muted but not yet restored. If
-  ghostrun itself is killed with `TerminateProcess` (for example by an agent's tool timeout) before it can
-  restore, the next ghostrun run that sees that app treats it as originally unmuted, which repairs it. Until then
-  the app stays muted on its own; unmute it in the Volume mixer if needed. When ghostrun is started from an
-  MSIX-packaged app (such as the Claude desktop app), Windows redirects that journal into the package's
-  `LocalCache` folder. Runs started from the same app see the same copy.
+- keeps a journal, `%USERPROFILE%\.ghostrun\audio-journal.json`, of apps that are muted but not yet restored
+  (`GHOSTRUN_HOME` overrides the folder). If ghostrun itself is killed with `TerminateProcess` (for example by an
+  agent's tool timeout) before it can restore, the next ghostrun run that sees that app treats it as originally
+  unmuted, which repairs it. Until then the app stays muted on its own; unmute it in the Volume mixer if needed.
+
+  The journal is deliberately **not** under `%LOCALAPPDATA%`. When ghostrun is started from an MSIX-packaged app
+  (such as the Claude desktop app), Windows silently redirects files created under `%LOCALAPPDATA%` into the
+  package's `LocalCache` folder. A terminal run and an agent run would then each keep their own journal, and
+  neither could repair the other's leftovers. The user profile root is not virtualized.
+  `tests\cross-env\cross-env-test.ps1` proves this. It force-kills a ghostrun inside the sandbox, has a ghostrun
+  started outside the sandbox (via explorer) repair it, and then does the same in the other direction. It also
+  shows that a `%LOCALAPPDATA%` file created inside is invisible outside. A leftover
+  `%LOCALAPPDATA%\GhostRun\audio-restore.txt` from version 0.1 is migrated once, then deleted.
 
 ## Portability
 

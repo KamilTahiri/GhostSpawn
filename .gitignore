@@ -30,3 +30,6 @@ Desktop.ini
 # Secrets
 .env
 .env.*
+
+# Cross-environment test scratch folders
+.probe-*/
