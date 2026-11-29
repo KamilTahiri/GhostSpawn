@@ -2,6 +2,9 @@
 using System.Globalization;
 using GhostRun;
 
+// Windows-only tool: Win32, Core Audio and the registry.
+[assembly: System.Runtime.Versioning.SupportedOSPlatform("windows")]
+
 const int ExitUsage = 125;
 
 const string Usage = """

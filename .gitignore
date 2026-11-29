@@ -9,6 +9,8 @@ TestResults/
 
 # Test output (screenshots, captures)
 *.png
+test_capture*
+screenshots/
 
 # IDE / user files
 .vs/
@@ -19,6 +21,7 @@ TestResults/
 *.userprefs
 *.DotSettings.user
 .claude/settings.local.json
+.claude/worktrees/
 
 # OS / misc
 Thumbs.db
@@ -26,6 +29,9 @@ Desktop.ini
 .DS_Store
 *.tmp
 *.log
+*.binlog
+*.bak
+*.orig
 
 # Secrets
 .env

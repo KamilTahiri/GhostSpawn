@@ -15,6 +15,19 @@
     <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == ''">win-x64</RuntimeIdentifier>
   </PropertyGroup>
 
+  <!-- Project metadata (shown in the exe's file properties and used if it is ever packed as a dotnet tool). -->
+  <PropertyGroup>
+    <Product>GhostRun</Product>
+    <Description>Run any command on an invisible Windows desktop ("Xvfb for Windows"): GUI windows never appear or take focus, stdio stays in the terminal, the whole process tree is killed on exit, with optional PNG screenshots.</Description>
+    <Authors>GhostRun contributors</Authors>
+    <Copyright>Copyright (c) GhostRun contributors</Copyright>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/KamilTahiri/GhostRun</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/KamilTahiri/GhostRun</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>windows;desktop;headless;xvfb;gui-testing;screenshot;ai-agents</PackageTags>
+  </PropertyGroup>
+
   <!-- `dotnet publish -c Release` produces one self-contained ghostrun.exe (no runtime needed). -->
   <PropertyGroup>
     <PublishSingleFile>true</PublishSingleFile>
