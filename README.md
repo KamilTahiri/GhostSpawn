@@ -23,8 +23,35 @@ It is a single self-contained `.exe` (no .NET runtime needed) built from plain W
 
 ## Quick start
 
-Requirements: Windows 10 version 1703 or later (developed and tested on Windows 11), and the
-[.NET 10 SDK](https://dotnet.microsoft.com/download) to build.
+Requirements: Windows 10 version 1703 or later (developed and tested on Windows 11). The release binaries are
+self-contained, so no .NET runtime is needed.
+
+### Option 1: download a release (recommended)
+
+1. Download the zip for your machine from [GitHub Releases](https://github.com/KamilTahiri/GhostRun/releases/latest):
+   `ghostrun-<version>-win-x64.zip` for Intel/AMD PCs, `ghostrun-<version>-win-arm64.zip` for Windows on ARM.
+2. Optionally check it against `SHA256SUMS.txt` from the same release:
+   `Get-FileHash .\ghostrun-*-win-x64.zip -Algorithm SHA256` must match the listed hash.
+3. Extract `ghostrun.exe` to a folder on your `PATH`, or install it for the current user (no admin rights needed):
+
+```powershell
+$dir = "$env:LOCALAPPDATA\Programs\GhostRun"
+New-Item -ItemType Directory -Force $dir | Out-Null
+Expand-Archive .\ghostrun-*-win-x64.zip $dir -Force
+$p = [Environment]::GetEnvironmentVariable('Path', 'User')
+if (($p -split ';') -notcontains $dir) { [Environment]::SetEnvironmentVariable('Path', "$p;$dir", 'User') }
+```
+
+Open a new terminal and run `ghostrun --help`.
+
+> **The binary is not code-signed.** Windows Defender SmartScreen may show "Windows protected your PC" the first
+> time you run it (choose *More info → Run anyway*). Files downloaded in a browser can also be unblocked with
+> `Unblock-File .\ghostrun.exe`. If you'd rather not trust a prebuilt binary, compare it with `SHA256SUMS.txt`
+> or build it yourself (option 2).
+
+### Option 2: build from source
+
+Needs the [.NET 10 SDK](https://dotnet.microsoft.com/download).
 
 ```powershell
 git clone https://github.com/KamilTahiri/GhostRun.git
@@ -33,19 +60,8 @@ dotnet publish -c Release -o ..\publish                      # x64:   ..\publish
 dotnet publish -c Release -r win-arm64 -o ..\publish-arm64   # ARM64: native build for Windows on ARM
 ```
 
-The x64 build also runs on ARM64 Windows 11 under emulation; the `win-arm64` build is native.
-
-Install it for the current user (no admin rights needed) and add it to `PATH`:
-
-```powershell
-$dir = "$env:LOCALAPPDATA\Programs\GhostRun"
-New-Item -ItemType Directory -Force $dir | Out-Null
-Copy-Item ..\publish\ghostrun.exe $dir -Force
-$p = [Environment]::GetEnvironmentVariable('Path', 'User')
-if (($p -split ';') -notcontains $dir) { [Environment]::SetEnvironmentVariable('Path', "$p;$dir", 'User') }
-```
-
-Open a new terminal and run `ghostrun --help`.
+The x64 build also runs on ARM64 Windows 11 under emulation; the `win-arm64` build is native. Copy
+`publish\ghostrun.exe` to a folder on your `PATH` (for example the `$dir` above).
 
 ## Usage
 
