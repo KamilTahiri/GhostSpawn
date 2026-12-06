@@ -25,6 +25,18 @@ namespace GhostRun;
 ///  * a journal (see <see cref="AudioJournal"/>) lists apps that are muted but not yet restored. If
 ///    ghostrun is killed before it can restore, the next run treats those apps as originally unmuted;
 ///  * the shared "System Sounds" session (MessageBox/MessageBeep sounds of every app) is never touched.
+///
+/// The user's own copies of the same executable, outside the job (see <see cref="HandleOutside"/>).
+/// Verified on Windows 11: muting one session never changes another session that is already running,
+/// but the volume mixer persists the mute a few seconds later, and a session created after that (the
+/// user starting the same app while ghostrun runs) starts muted. SetGroupingParam does not change this:
+/// the persisted state is keyed by the session identifier (exe path + session GUID), and grouping GUIDs
+/// are already unique per process. Therefore:
+///  * a new session outside the job, of an app ghostrun is muting whose pre-ghostrun state was unmuted,
+///    that starts muted is unmuted once, inside OnSessionCreated. It is never touched again, so the
+///    user can still mute it, and a process the user has muted (a muted session seen by a poll) is left alone;
+///  * as a safeguard, after each mute ghostrun checks the outside sessions of the same app it saw unmuted,
+///    and unmutes any that the mute dragged along.
 /// </summary>
 internal sealed partial class AudioMuter
 {
@@ -38,6 +50,10 @@ internal sealed partial class AudioMuter
     private readonly object _gate = new();
     private readonly Dictionary<string, Muted> _muted = new();         // by session instance id
     private readonly Dictionary<string, IAudioSessionManager2> _managers = new(); // by endpoint id
+    private readonly Dictionary<string, bool> _appOriginallyMuted = new(StringComparer.OrdinalIgnoreCase); // by app key
+    private readonly Dictionary<string, Outside> _outside = new();     // sessions outside the job, by session instance id
+    private readonly HashSet<uint> _userMutedPids = new();             // outside processes seen muted: leave them as they are
+    private int _pollRound;
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private Thread? _thread;
     private nint _sinkPtr;   // our IAudioSessionNotification, as handed to the session managers
@@ -45,6 +61,16 @@ internal sealed partial class AudioMuter
     private bool _systemSoundsNoted;
 
     private sealed record Muted(ISimpleAudioVolume Volume, uint Pid, string AppKey, bool OriginallyMuted);
+
+    /// <summary>A session of a process outside the job, as last seen.</summary>
+    private sealed class Outside(ISimpleAudioVolume volume, uint pid, string appKey)
+    {
+        public ISimpleAudioVolume Volume { get; } = volume;
+        public uint Pid { get; } = pid;
+        public string AppKey { get; } = appKey;
+        public bool Muted { get; set; }
+        public int SeenRound { get; set; }
+    }
 
     public AudioMuter(JobObject job, Action<string>? log)
     {
@@ -55,6 +81,7 @@ internal sealed partial class AudioMuter
     /// <summary>Statistics for tests and --verbose: how each session was caught.</summary>
     public int MutedByNotification { get; private set; }
     public int MutedByEnumeration { get; private set; }
+    public int OutsideUnmuted { get; private set; }
 
     public void Start()
     {
@@ -102,6 +129,7 @@ internal sealed partial class AudioMuter
                     {
                         foreach (var m in Snapshot()) EnumerateExisting(m, "poll");
                     }
+                    PruneOutside();
                 }
                 catch (Exception ex)
                 {
@@ -208,7 +236,11 @@ internal sealed partial class AudioMuter
         // Fails for sessions shared by several processes: those are never ours alone.
         if (session.GetProcessId(out uint pid) != S_OK) return;
         pids ??= JobPids();
-        if (!pids.Contains(pid)) return;
+        if (!pids.Contains(pid))
+        {
+            HandleOutside(session, pid, via);
+            return;
+        }
 
         session.GetSessionInstanceIdentifier(out nint instPtr);
         string instance = TakeString(instPtr) ?? $"pid{pid}";
@@ -235,10 +267,87 @@ internal sealed partial class AudioMuter
             bool original = wasMuted != 0 && !AudioJournal.Contains(appKey); // journal: muted by a killed ghostrun
             AudioJournal.Add(appKey);
             _muted[instance] = new Muted(volume, pid, appKey, original);
+            _appOriginallyMuted.TryAdd(appKey, original); // the first session of the app tells its pre-ghostrun state
             if (via == "notification") MutedByNotification++; else MutedByEnumeration++;
             _log?.Invoke($"audio: muted session of pid {pid} ({ShortApp(appKey)}) via {via} at +{_clock.ElapsedMilliseconds} ms " +
                          $"(SetMute {muteUs:0} us after the check), stream was {(state == 1 ? "already playing" : "not started yet")}, " +
                          $"originally {(original ? "muted" : "unmuted")}");
+            GuardOutside(appKey);
+        }
+    }
+
+    /// <summary>
+    /// A session of a process outside the job. A new one (notification) of an app ghostrun is muting that
+    /// inherited the persisted mute is unmuted once; every one is remembered for <see cref="GuardOutside"/>.
+    /// </summary>
+    private void HandleOutside(IAudioSessionControl2 session, uint pid, string via)
+    {
+        session.GetSessionInstanceIdentifier(out nint instPtr);
+        string? instance = TakeString(instPtr);
+        if (instance is null) return;
+        var volume = (ISimpleAudioVolume)session;
+        lock (_gate)
+        {
+            if (_stopping) return;
+            if (_outside.TryGetValue(instance, out var known))
+            {
+                known.SeenRound = _pollRound;
+                if (volume.GetMute(out int nowMuted) < 0) return;
+                known.Muted = nowMuted != 0;
+                if (known.Muted) _userMutedPids.Add(pid); // muted after ghostrun saw it: the user's choice
+                return;
+            }
+
+            session.GetSessionIdentifier(out nint idPtr);
+            string appKey = AppKey(TakeString(idPtr) ?? instance);
+            if (volume.GetMute(out int muted) < 0) return;
+            var entry = new Outside(volume, pid, appKey) { Muted = muted != 0, SeenRound = _pollRound };
+            _outside[instance] = entry;
+
+            if (!entry.Muted) return;
+            bool inherited = via == "notification"                                     // a new session, not one that already existed
+                && _appOriginallyMuted.TryGetValue(appKey, out bool wasMuted) && !wasMuted // an app ghostrun muted, unmuted before
+                && !_userMutedPids.Contains(pid);                                       // the user has not muted this process
+            if (!inherited)
+            {
+                _userMutedPids.Add(pid);
+                return;
+            }
+            int hr = volume.SetMute(0, EventContext);
+            if (hr < 0) { _log?.Invoke($"audio: unmuting new session of pid {pid} (outside the job) failed: 0x{hr:X8}"); return; }
+            entry.Muted = false;
+            OutsideUnmuted++;
+            _log?.Invoke($"audio: unmuted new session of pid {pid} ({ShortApp(appKey)}, outside the job) at +{_clock.ElapsedMilliseconds} ms: " +
+                         "it inherited the mute Windows persisted for the app");
+        }
+    }
+
+    /// <summary>
+    /// After muting a session of <paramref name="appKey"/>: an outside session of the same app that was last
+    /// seen unmuted and is muted now was muted along with it, so it is unmuted again. Call under _gate.
+    /// </summary>
+    private void GuardOutside(string appKey)
+    {
+        foreach (var o in _outside.Values)
+        {
+            if (o.Muted || !string.Equals(o.AppKey, appKey, StringComparison.OrdinalIgnoreCase)) continue;
+            if (o.Volume.GetMute(out int muted) < 0 || muted == 0) continue;
+            int hr = o.Volume.SetMute(0, EventContext);
+            _log?.Invoke(hr < 0
+                ? $"audio: pid {o.Pid} (outside the job) was muted along with the job's session; unmuting failed: 0x{hr:X8}"
+                : $"audio: pid {o.Pid} (outside the job) was muted along with the job's session; unmuted it again");
+            if (hr >= 0) OutsideUnmuted++;
+        }
+    }
+
+    /// <summary>Forgets outside sessions no poll has seen for a while (expired and released).</summary>
+    private void PruneOutside()
+    {
+        lock (_gate)
+        {
+            _pollRound++;
+            foreach (var key in _outside.Where(kv => _pollRound - kv.Value.SeenRound > 20).Select(kv => kv.Key).ToList())
+                _outside.Remove(key);
         }
     }
 
@@ -263,7 +372,8 @@ internal sealed partial class AudioMuter
             foreach (var key in all.Select(m => m.AppKey).Distinct()) AudioJournal.Remove(key);
         if (all.Length > 0)
             _log?.Invoke($"audio: restored original mute state of {restored} session(s)" + (failed > 0 ? $", {failed} failed" : "") +
-                         $" (caught {MutedByNotification} by notification, {MutedByEnumeration} by enumeration)");
+                         $" (caught {MutedByNotification} by notification, {MutedByEnumeration} by enumeration" +
+                         (OutsideUnmuted > 0 ? $"; unmuted {OutsideUnmuted} session(s) outside the job)" : ")"));
         if (failed > 0)
             Console.Error.WriteLine($"ghostrun: audio: could not restore {failed} session(s); if an app stays muted, unmute it in the Volume mixer");
     }

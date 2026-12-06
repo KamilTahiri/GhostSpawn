@@ -9,11 +9,11 @@ namespace GhostRunTests
     public class SessionInfo
     {
         public uint Pid; public bool IsSystemSounds; public bool Muted; public float Volume; public float Peak;
-        public int State; public string Device;
+        public int State; public string Device; public string SessionId; public string InstanceId; public Guid Grouping;
         public override string ToString()
         {
-            return string.Format("pid={0} system={1} muted={2} vol={3:0.00} peak={4:0.000} state={5} dev={6}",
-                Pid, IsSystemSounds, Muted, Volume, Peak, State, Device);
+            return string.Format("pid={0} system={1} muted={2} vol={3:0.00} peak={4:0.000} state={5} dev={6} grouping={7} id={8}",
+                Pid, IsSystemSounds, Muted, Volume, Peak, State, Device, Grouping, SessionId);
         }
     }
 
@@ -66,7 +66,7 @@ namespace GhostRunTests
             int GetIconPath(out IntPtr a);
             int SetIconPath(IntPtr a, IntPtr b);
             int GetGroupingParam(out Guid g);
-            int SetGroupingParam(IntPtr a, IntPtr b);
+            int SetGroupingParam(ref Guid g, IntPtr ctx);
             int RegisterAudioSessionNotification(IntPtr a);
             int UnregisterAudioSessionNotification(IntPtr a);
             int GetSessionIdentifier(out IntPtr a);
@@ -102,6 +102,25 @@ namespace GhostRunTests
                 changed++;
             });
             return changed;
+        }
+
+        /// <summary>Gives every session of <paramref name="pid"/> the grouping GUID <paramref name="grouping"/>; returns how many.</summary>
+        public static int SetGrouping(uint pid, Guid grouping)
+        {
+            int changed = 0;
+            ForEachSession((s, p) =>
+            {
+                if (p != pid) return;
+                s.SetGroupingParam(ref grouping, IntPtr.Zero);
+                changed++;
+            });
+            return changed;
+        }
+
+        static string Take(IntPtr p)
+        {
+            if (p == IntPtr.Zero) return null;
+            try { return Marshal.PtrToStringUni(p); } finally { Marshal.FreeCoTaskMem(p); }
         }
 
         static void ForEachSession(Action<IAudioSessionControl2, uint> action)
@@ -149,6 +168,9 @@ namespace GhostRunTests
                     s.GetProcessId(out info.Pid);
                     info.IsSystemSounds = s.IsSystemSoundsSession() == 0;
                     s.GetState(out info.State);
+                    s.GetGroupingParam(out info.Grouping);
+                    IntPtr idp; s.GetSessionIdentifier(out idp); info.SessionId = Take(idp);
+                    s.GetSessionInstanceIdentifier(out idp); info.InstanceId = Take(idp);
                     var vol = (ISimpleAudioVolume)s;
                     int m; vol.GetMute(out m); info.Muted = m != 0;
                     vol.GetMasterVolume(out info.Volume);

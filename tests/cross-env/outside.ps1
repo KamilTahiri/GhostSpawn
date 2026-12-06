@@ -14,7 +14,8 @@ $r.Add("journalBeforeRepair=$(if (Test-Path $journal) { (Get-Content $journal -R
 
 & $Exe -v -t 3 -- powershell -NoProfile -ExecutionPolicy Bypass -File $fixture -Seconds 6 2>&1 |
     ForEach-Object { "$_" } | Where-Object { $_ -match 'audio: (muted|restored)' } | ForEach-Object { $r.Add("repairLog=$_") }
-$r.Add("journalAfterRepair=$(Test-Path $journal)")
+# Only powershell.exe counts: the journal may also hold real leftovers of the user's own killed runs.
+$r.Add("journalAfterRepair=$((Test-Path $journal) -and ((Get-Content $journal -Raw) -match 'powershell\.exe'))")
 
 $p = Start-Process $Exe -ArgumentList @('-t', '20', '--', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$fixture`"", '-Seconds', '20') -WindowStyle Hidden -PassThru
 Start-Sleep -Milliseconds 2500

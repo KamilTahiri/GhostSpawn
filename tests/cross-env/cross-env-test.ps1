@@ -63,7 +63,7 @@ else {
     }
     Check ($res.journalBeforeRepair -match 'powershell\.exe') 'outside read the journal entry written by the inside kill'
     Check (@($repairLogs | Where-Object { $_ -match 'originally unmuted' }).Count -gt 0) 'outside run treated powershell.exe as originally unmuted (journal honoured)'
-    Check ($res.journalAfterRepair -eq 'False') 'outside repair emptied the journal'
+    Check ($res.journalAfterRepair -eq 'False') 'outside repair removed the powershell.exe journal entry'
     Check ($res.journalAfterOutsideKill -match 'powershell\.exe') 'outside kill: journal entry written (same file)'
 }
 
@@ -72,7 +72,7 @@ Check ((Test-Path $journal) -and (Get-Content $journal -Raw) -match 'powershell\
 $log = & $Exe -v -t 3 -- powershell -NoProfile -ExecutionPolicy Bypass -File $fixture -Seconds 6 2>&1 | ForEach-Object { "$_" }
 $log | Where-Object { $_ -match 'audio: muted' } | ForEach-Object { "  inside: $_" }
 Check (@($log | Where-Object { $_ -match 'originally unmuted' }).Count -gt 0) 'inside run treated powershell.exe as originally unmuted (journal honoured)'
-Check (-not (Test-Path $journal)) 'inside repair emptied the journal'
+Check (-not ((Test-Path $journal) -and (Get-Content $journal -Raw) -match 'powershell\.exe')) 'inside repair removed the powershell.exe journal entry'
 $m = Normal-Run-Muted
 Check ($m.Count -gt 0 -and -not ($m -contains $true)) "afterwards a normal powershell.exe is not muted ($($m -join ','))"
 

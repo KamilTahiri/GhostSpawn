@@ -153,6 +153,9 @@ soon as a process in the job creates it, before the stream starts. A 500 ms poll
 volume mixer remembers mute per executable, so ghostrun restores each app's original state after the kill. It
 keeps a small journal in `%USERPROFILE%\.ghostrun\` (`GHOSTRUN_HOME` overrides it), so that if ghostrun is
 hard-killed, the next run repairs the leftover mute.
+Your own copies of the same app, outside ghostrun, keep their sound: a running copy is never touched, and a copy you
+start while ghostrun runs (which Windows would start muted, because it persists the mute a few seconds after it
+changes) is unmuted once when its audio session is created. If you had muted the app yourself before, it stays muted.
 
 The journal is not under `%LOCALAPPDATA%` on purpose: when ghostrun runs inside an MSIX-packaged app, Windows
 redirects files created there to a private per-package folder, and runs inside and outside the package would no
@@ -219,7 +222,7 @@ is the Release build. The exit code is the number of failed checks.
 | `verify.ps1` | Notepad runs on the hidden desktop: no visible window, focus never taken, exit code 124, no process left |
 | `signals-test.ps1` | Ctrl+Break exits with 130 and leaves nothing behind; a hard kill of ghostrun still kills the tree |
 | `screenshot-tests.ps1` | Exact colours from Edge; a MessageBox above its parent with no DPI bands; a screen-wide WPF window whose 5 columns and edge markers must all be present; restore and crash repair of the WPF switch |
-| `audio-test.ps1` | The wrapped app is muted by the session notification, other apps are untouched, the mute is restored, `--allow-audio` works, and a hard kill is repaired. `-MessageBoxProbe` checks where MessageBox sounds go (it plays one sound) |
+| `audio-test.ps1` | The wrapped app is muted by the session notification, other apps are untouched, the mute is restored, `--allow-audio` works, a hard kill is repaired, and copies of the same exe outside ghostrun (already open, started meanwhile, or muted by the user) keep their own mute state (`-SkipConcurrent` skips this ~1 min part). `-MessageBoxProbe` checks where MessageBox sounds go (it plays one sound) |
 | `cross-env\cross-env-test.ps1` | Run from inside an MSIX-packaged app's shell. A ghostrun inside and one outside the package share the audio journal and repair each other's leftovers |
 
 ```powershell

@@ -5,7 +5,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <RootNamespace>GhostRun</RootNamespace>
     <AssemblyName>ghostrun</AssemblyName>
-    <Version>0.3.0</Version>
+    <Version>0.3.1</Version>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <!-- Native/ uses raw pointers and function pointers for P/Invoke. -->
