@@ -39,6 +39,9 @@ internal sealed unsafe class GhostRunner
     private AudioMuter? _audio;
     private bool _wpfSoftware;
     private bool _cleanedUp;
+    private readonly string _jobName = $@"Local\GhostRun.Job.{Environment.ProcessId}.{Guid.NewGuid():N}";
+    private readonly object _watchdogLock = new();
+    private bool _watchdogStarted;
 
     public GhostRunner(GhostRunOptions options) => _options = options;
 
@@ -61,8 +64,9 @@ internal sealed unsafe class GhostRunner
             _desktop = HiddenDesktop.Create(desktopName);
             Log($"CreateDesktopW(\"{desktopName}\", GENERIC_ALL) -> 0x{_desktop.DangerousHandle:X} ({_desktop.FullName})");
 
-            _job = JobObject.CreateKillOnClose();
-            Log($"CreateJobObjectW -> 0x{_job.DangerousHandle:X} (KILL_ON_JOB_CLOSE | DIE_ON_UNHANDLED_EXCEPTION)");
+            _job = JobObject.CreateKillOnClose(_jobName);
+            Log($"CreateJobObjectW(\"{_jobName}\") -> 0x{_job.DangerousHandle:X} (KILL_ON_JOB_CLOSE | DIE_ON_UNHANDLED_EXCEPTION)");
+            if (_wpfSoftware) StartWatchdog("WPF render switch");
 
             var (app, commandLine) = CommandLineBuilder.Build(_options.Command);
             Log($"command line: {commandLine}" + (app is null ? "" : $"  [image: {app}]"));
@@ -81,7 +85,7 @@ internal sealed unsafe class GhostRunner
             if (!_options.AllowAudio)
             {
                 // Started before the process runs, so its first audio session is caught within one poll.
-                _audio = new AudioMuter(_job, _options.Verbose ? Log : null);
+                _audio = new AudioMuter(_job, _options.Verbose ? Log : null, onJournaled: () => StartWatchdog("muted audio"));
                 _audio.Start();
                 Log("audio: muting sessions of processes in the job (--allow-audio to disable)");
             }
@@ -97,6 +101,34 @@ internal sealed unsafe class GhostRunner
             Cleanup();
             Win32Process.SetConsoleCtrlHandler(&OnConsoleCtrl, false);
             s_current = null;
+        }
+    }
+
+    /// <summary>
+    /// Starts the detached watchdog (see <see cref="Watchdog"/>) once, the first time this run records state that
+    /// must be undone, and waits up to 3 s until it holds the job's sessions. Failures are logged, never fatal.
+    /// </summary>
+    private void StartWatchdog(string reason)
+    {
+        lock (_watchdogLock)
+        {
+            if (_watchdogStarted || _cleanedUp || Watchdog.Disabled) return;
+            _watchdogStarted = true;
+            try
+            {
+                string ready = $@"Local\GhostRun.WatchdogReady.{Guid.NewGuid():N}";
+                using var readyEvent = new EventWaitHandle(false, EventResetMode.ManualReset, ready);
+                string exe = Environment.ProcessPath ?? throw new InvalidOperationException("own path unknown");
+                string cmd = $"{CommandLineBuilder.Quote(exe)} --watchdog {Environment.ProcessId} {CommandLineBuilder.Quote(_jobName)} {CommandLineBuilder.Quote(ready)}";
+                uint pid = DetachedProcess.Start(exe, cmd, out bool brokeAway);
+                bool ok = readyEvent.WaitOne(3000);
+                Log($"watchdog pid {pid} started for {reason} ({(brokeAway ? "outside our job" : "breakaway not allowed: inside the caller's job")}), " +
+                    (ok ? "ready" : "not ready after 3 s"));
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"ghostrun: could not start the watchdog ({ex.Message}); if ghostrun is killed, the next run repairs the audio");
+            }
         }
     }
 

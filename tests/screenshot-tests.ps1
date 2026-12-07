@@ -83,13 +83,24 @@ if (Test-Path $png) {
 else { Check $false 'wide: PNG written' }
 Check ((WpfSwitch) -eq $wpfBefore -and -not (Test-Path $wpfJournal)) "wide: WPF render switch restored ('$(WpfSwitch)', was '$wpfBefore') and no journal left"
 
-# --- 4. ghostrun hard-killed during a --screenshot run: the next run repairs the switch -------------
+# --- 4. ghostrun hard-killed during a --screenshot run ----------------------------------------------
 if ($wpfBefore -eq 1) { 'SKIP wpf repair: DisableHWAcceleration is already 1 for this user (ghostrun leaves it alone)' }
 else {
+    # 4a. its watchdog restores the switch right away
+    $g = Start-Process $Exe -ArgumentList @('-v', '-t', '30', '-s', "`"$work\killed-wd.png`"", '--', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$wide`"") -NoNewWindow -PassThru -RedirectStandardError "$work\kw.err" -RedirectStandardOutput "$work\kw.out"
+    for ($i = 0; $i -lt 50 -and -not (Select-String -Path "$work\kw.err" -Pattern 'watchdog pid \d+ started.*ready' -Quiet -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 100 }
+    Check ((WpfSwitch) -eq 1 -and (Test-Path $wpfJournal)) 'wpf watchdog: switch set and watchdog ready while the --screenshot run is active'
+    Stop-Process -Id $g.Id -Force; Start-Sleep -Milliseconds 1500
+    Check ((WpfSwitch) -eq $wpfBefore -and -not (Test-Path $wpfJournal)) "wpf watchdog: 1.5 s after TerminateProcess(ghostrun) the switch is restored ('$(WpfSwitch)') and the journal removed"
+    Check (@(Get-CimInstance Win32_Process -Filter "Name='ghostrun.exe'" | Where-Object { $_.CommandLine -match '--watchdog' }).Count -eq 0) 'wpf watchdog: no watchdog process left'
+
+    # 4b. without a watchdog, the next run repairs the switch
+    $env:GHOSTRUN_NO_WATCHDOG = '1'
     $g = Start-Process $Exe -ArgumentList @('-t', '30', '-s', "`"$work\killed.png`"", '--', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$wide`"") -NoNewWindow -PassThru -RedirectStandardError "$work\k.err" -RedirectStandardOutput "$work\k.out"
     for ($i = 0; $i -lt 50 -and (WpfSwitch) -ne 1; $i++) { Start-Sleep -Milliseconds 100 }
     Check ((WpfSwitch) -eq 1) 'wpf repair: switch set while the --screenshot run is active'
     Stop-Process -Id $g.Id -Force; Start-Sleep -Milliseconds 500
+    Remove-Item Env:GHOSTRUN_NO_WATCHDOG
     Check ((WpfSwitch) -eq 1 -and (Test-Path $wpfJournal)) 'wpf repair: after TerminateProcess(ghostrun) the switch is still set and the journal exists'
     $log = & $Exe --verbose --timeout 2 -- cmd /c exit 0 2>&1 | ForEach-Object { "$_" }
     $log | Where-Object { $_ -match 'wpf:' } | ForEach-Object { "  $_" }

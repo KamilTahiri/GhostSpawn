@@ -8,6 +8,14 @@ internal static unsafe partial class Win32Process
     public const uint CREATE_SUSPENDED = 0x00000004;
     public const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
     public const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
+    public const uint DETACHED_PROCESS = 0x00000008;
+    public const uint CREATE_NEW_PROCESS_GROUP = 0x00000200;
+    public const uint CREATE_BREAKAWAY_FROM_JOB = 0x01000000;
+    public const uint CREATE_NO_WINDOW = 0x08000000;
+    public const int ERROR_ACCESS_DENIED = 5;
+
+    public const uint SYNCHRONIZE = 0x00100000;
+    public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 
     public const uint STARTF_USESTDHANDLES = 0x00000100;
 
@@ -74,6 +82,9 @@ internal static unsafe partial class Win32Process
 
     [LibraryImport("kernel32.dll")]
     public static partial void DeleteProcThreadAttributeList(nint lpAttributeList);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    public static partial nint OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     public static partial uint ResumeThread(nint hThread);
@@ -244,5 +255,46 @@ internal sealed unsafe class SuspendedProcess : IDisposable
     {
         if (_hThread != 0) { Win32Process.CloseHandle(_hThread); _hThread = 0; }
         if (ProcessHandle != 0) { Win32Process.CloseHandle(ProcessHandle); ProcessHandle = 0; }
+    }
+}
+
+internal static unsafe class DetachedProcess
+{
+    /// <summary>
+    /// Starts a process with no console, no inherited handles (so it never holds our caller's stdout pipe
+    /// open), in the system directory (so it never locks the caller's working folder), and outside any job
+    /// this process is in (CREATE_BREAKAWAY_FROM_JOB), so killing us or our job does not kill it. Where the
+    /// job forbids breakaway, it is started inside that job instead. Returns the pid.
+    /// </summary>
+    public static uint Start(string exe, string commandLine, out bool brokeAway)
+    {
+        char[] cmd = new char[commandLine.Length + 1];
+        commandLine.CopyTo(0, cmd, 0, commandLine.Length);
+        string dir = Environment.SystemDirectory;
+        uint baseFlags = Win32Process.DETACHED_PROCESS | Win32Process.CREATE_NO_WINDOW | Win32Process.CREATE_NEW_PROCESS_GROUP;
+        foreach (bool breakaway in new[] { true, false })
+        {
+            var si = new Win32Process.STARTUPINFOEXW();
+            si.StartupInfo.cb = (uint)sizeof(Win32Process.STARTUPINFOW);
+            var pi = new Win32Process.PROCESS_INFORMATION();
+            uint flags = baseFlags | (breakaway ? Win32Process.CREATE_BREAKAWAY_FROM_JOB : 0);
+            bool ok;
+            fixed (char* app = exe)
+            fixed (char* c = cmd)
+            fixed (char* d = dir)
+            {
+                ok = Win32Process.CreateProcess(app, c, 0, 0, bInheritHandles: false, flags, 0, d, &si, &pi);
+            }
+            if (ok)
+            {
+                Win32Process.CloseHandle(pi.hThread);
+                Win32Process.CloseHandle(pi.hProcess);
+                brokeAway = breakaway;
+                return pi.dwProcessId;
+            }
+            if (!breakaway || Marshal.GetLastPInvokeError() != Win32Process.ERROR_ACCESS_DENIED)
+                throw Win32Error.Last($"CreateProcessW({exe})");
+        }
+        throw new InvalidOperationException("unreachable");
     }
 }

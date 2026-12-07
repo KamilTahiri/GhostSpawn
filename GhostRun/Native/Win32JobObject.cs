@@ -8,6 +8,8 @@ internal static unsafe partial class Win32JobObject
 {
     public const uint JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION = 0x00000400;
     public const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+    public const uint JOB_OBJECT_QUERY = 0x0004;
+    public const uint JOB_OBJECT_TERMINATE = 0x0008;
 
     public const int JobObjectBasicAccountingInformation = 1;
     public const int JobObjectBasicProcessIdList = 3;
@@ -55,6 +57,9 @@ internal static unsafe partial class Win32JobObject
     [LibraryImport("kernel32.dll", EntryPoint = "CreateJobObjectW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     public static partial SafeFileHandle CreateJobObject(nint lpJobAttributes, string? lpName);
 
+    [LibraryImport("kernel32.dll", EntryPoint = "OpenJobObjectW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    public static partial SafeFileHandle OpenJobObject(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, string lpName);
+
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool SetInformationJobObject(SafeFileHandle hJob, int infoClass, void* lpInfo, uint cbInfoLength);
@@ -84,9 +89,10 @@ internal sealed unsafe class JobObject : IDisposable
 
     public nint DangerousHandle => _handle.DangerousGetHandle();
 
-    public static JobObject CreateKillOnClose()
+    /// <param name="name">Optional object name (e.g. Local\...), so the watchdog can open the same job.</param>
+    public static JobObject CreateKillOnClose(string? name = null)
     {
-        SafeFileHandle handle = Win32JobObject.CreateJobObject(0, null);
+        SafeFileHandle handle = Win32JobObject.CreateJobObject(0, name);
         if (handle.IsInvalid)
         {
             var ex = Win32Error.Last("CreateJobObjectW");
@@ -108,6 +114,15 @@ internal sealed unsafe class JobObject : IDisposable
             throw ex;
         }
         return new JobObject(handle);
+    }
+
+    /// <summary>Opens a named job for querying and terminating; null if it no longer exists.</summary>
+    public static JobObject? Open(string name)
+    {
+        SafeFileHandle handle = Win32JobObject.OpenJobObject(Win32JobObject.JOB_OBJECT_QUERY | Win32JobObject.JOB_OBJECT_TERMINATE, false, name);
+        if (!handle.IsInvalid) return new JobObject(handle);
+        handle.SetHandleAsInvalid();
+        return null;
     }
 
     public void Assign(nint hProcess) =>

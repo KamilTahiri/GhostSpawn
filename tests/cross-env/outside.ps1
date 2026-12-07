@@ -4,6 +4,7 @@
 # 3. Leaves its own leftover: starts ghostrun and force-kills it, for the inside side to repair.
 param([string]$Id, [string]$Root, [string]$Exe, [string]$Out)
 $ErrorActionPreference = 'Continue'
+$env:GHOSTRUN_NO_WATCHDOG = '1'   # this test needs the leftover a kill leaves (the watchdog would clean it)
 $journal = Join-Path $env:USERPROFILE '.ghostrun\audio-journal.json'
 $fixture = Join-Path $Root 'tests\fixtures\play-silence.ps1'
 $r = [Collections.Generic.List[string]]::new()

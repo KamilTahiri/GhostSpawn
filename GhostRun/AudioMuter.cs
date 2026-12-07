@@ -23,7 +23,9 @@ namespace GhostRun;
 ///    the mute on the expired session still updates the persisted value, and no sound can leak since
 ///    the processes are already gone;
 ///  * a journal (see <see cref="AudioJournal"/>) lists apps that are muted but not yet restored. If
-///    ghostrun is killed before it can restore, the next run treats those apps as originally unmuted;
+///    ghostrun is killed before it can restore, its watchdog (see <see cref="Watchdog"/>, which runs this
+///    class in track-only mode to hold the same sessions) restores them; failing that, the next run treats
+///    those apps as originally unmuted;
 ///  * the shared "System Sounds" session (MessageBox/MessageBeep sounds of every app) is never touched.
 ///
 /// The user's own copies of the same executable, outside the job (see <see cref="HandleOutside"/>).
@@ -43,9 +45,15 @@ internal sealed partial class AudioMuter
     private static readonly Guid EventContext = new("6a1f4c3e-8b7d-4e52-9c0a-2f5d7e9b1c48"); // "ghostrun"
     private const int SafetyPollMs = 500;
     private const int DeviceRefreshPolls = 4; // look for new playback endpoints every ~2 s
+    private const int TrackPollMs = 5000;     // track-only (watchdog): notifications do the work, a slow poll for new devices
 
     private readonly JobObject _job;
     private readonly Action<string>? _log;
+    private readonly bool _trackOnly;
+    private readonly Action? _onJournaled;
+    private int _journaled;
+    private ISet<string>? _restoreOnly;
+    private readonly HashSet<string> _restoredApps = new(StringComparer.OrdinalIgnoreCase);
     private readonly ManualResetEvent _stop = new(false);
     private readonly object _gate = new();
     private readonly Dictionary<string, Muted> _muted = new();         // by session instance id
@@ -72,11 +80,19 @@ internal sealed partial class AudioMuter
         public int SeenRound { get; set; }
     }
 
-    public AudioMuter(JobObject job, Action<string>? log)
+    /// <param name="trackOnly">Watchdog mode: only hold references to the job's sessions (no muting, no journal),
+    /// so they can still be restored after the processes are gone.</param>
+    /// <param name="onJournaled">Called once, on a pool thread, after the first journal entry was written.</param>
+    public AudioMuter(JobObject job, Action<string>? log, bool trackOnly = false, Action? onJournaled = null)
     {
         _job = job;
         _log = log;
+        _trackOnly = trackOnly;
+        _onJournaled = onJournaled;
     }
+
+    /// <summary>Set once every playback endpoint has been enumerated and is being watched.</summary>
+    public ManualResetEventSlim Ready { get; } = new(false);
 
     /// <summary>Statistics for tests and --verbose: how each session was caught.</summary>
     public int MutedByNotification { get; private set; }
@@ -89,15 +105,21 @@ internal sealed partial class AudioMuter
         _thread.Start();
     }
 
-    /// <summary>Unregisters the notifications and restores every session's original mute state. Call after the job is drained.</summary>
-    public void RestoreAndStop()
+    /// <summary>
+    /// Unregisters the notifications and restores every session's original mute state. Call after the job is drained.
+    /// In track-only mode only the sessions of <paramref name="onlyApps"/> are unmuted, and the journal is left to
+    /// the caller. Returns the app keys that were restored.
+    /// </summary>
+    public IReadOnlySet<string> RestoreAndStop(ISet<string>? onlyApps = null)
     {
-        if (_thread is null) return;
+        if (_thread is null) return _restoredApps;
+        _restoreOnly = onlyApps;
         _stopping = true;
         _stop.Set();
         if (!_thread.Join(TimeSpan.FromSeconds(5)))
             Console.Error.WriteLine("ghostrun: audio: restore did not finish within 5 s");
         _thread = null;
+        return _restoredApps;
     }
 
     private void Run()
@@ -120,10 +142,11 @@ internal sealed partial class AudioMuter
             {
                 try
                 {
-                    if (polls++ % DeviceRefreshPolls == 0)
+                    if (_trackOnly || polls++ % DeviceRefreshPolls == 0)
                     {
                         enumerator ??= CreateEnumerator();
                         AttachNewEndpoints(enumerator);
+                        Ready.Set();
                     }
                     else
                     {
@@ -135,7 +158,7 @@ internal sealed partial class AudioMuter
                 {
                     _log?.Invoke($"audio: poll failed: {ex.Message}");
                 }
-            } while (!_stop.WaitOne(SafetyPollMs));
+            } while (!_stop.WaitOne(_trackOnly ? TrackPollMs : SafetyPollMs));
 
             Detach();
             Restore();
@@ -238,7 +261,7 @@ internal sealed partial class AudioMuter
         pids ??= JobPids();
         if (!pids.Contains(pid))
         {
-            HandleOutside(session, pid, via);
+            if (!_trackOnly) HandleOutside(session, pid, via);
             return;
         }
 
@@ -247,6 +270,13 @@ internal sealed partial class AudioMuter
         lock (_gate)
         {
             if (_stopping || _muted.ContainsKey(instance)) return;
+            if (_trackOnly)
+            {
+                // Holding the reference keeps the session object alive after its process is gone.
+                session.GetSessionIdentifier(out nint trackedId);
+                _muted[instance] = new Muted((ISimpleAudioVolume)session, pid, AppKey(TakeString(trackedId) ?? instance), false);
+                return;
+            }
 
             // Mute first, bookkeeping after: every microsecond before SetMute is audible if the app is
             // already playing. The journal (file I/O) is only needed for the restore, not for the mute.
@@ -265,7 +295,13 @@ internal sealed partial class AudioMuter
             session.GetSessionIdentifier(out nint idPtr);
             string appKey = AppKey(TakeString(idPtr) ?? instance);
             bool original = wasMuted != 0 && !AudioJournal.Contains(appKey); // journal: muted by a killed ghostrun
-            AudioJournal.Add(appKey);
+            if (!original)
+            {
+                // Only apps that must be unmuted again need a journal entry: an app that was muted stays right
+                // even if nobody restores it.
+                AudioJournal.Add(appKey);
+                if (Interlocked.Exchange(ref _journaled, 1) == 0 && _onJournaled is { } cb) ThreadPool.QueueUserWorkItem(_ => cb());
+            }
             _muted[instance] = new Muted(volume, pid, appKey, original);
             _appOriginallyMuted.TryAdd(appKey, original); // the first session of the app tells its pre-ghostrun state
             if (via == "notification") MutedByNotification++; else MutedByEnumeration++;
@@ -361,12 +397,20 @@ internal sealed partial class AudioMuter
     {
         Muted[] all;
         lock (_gate) { all = _muted.Values.ToArray(); _muted.Clear(); }
+        if (_trackOnly)
+        {
+            foreach (var m in all)
+                if (_restoreOnly?.Contains(m.AppKey) == true && m.Volume.SetMute(0, EventContext) >= 0)
+                    _restoredApps.Add(m.AppKey);
+            return;
+        }
         int restored = 0, failed = 0;
         foreach (var m in all)
         {
             int hr = m.Volume.SetMute(m.OriginallyMuted ? 1 : 0, EventContext);
             if (hr < 0) { failed++; _log?.Invoke($"audio: restoring pid {m.Pid} failed: 0x{hr:X8}"); continue; }
             restored++;
+            _restoredApps.Add(m.AppKey);
         }
         if (failed == 0)
             foreach (var key in all.Select(m => m.AppKey).Distinct()) AudioJournal.Remove(key);
@@ -414,6 +458,10 @@ internal sealed partial class AudioMuter
 /// MSIX-packaged app (e.g. Claude Desktop), Windows silently redirects files created there into the
 /// package's LocalCache, so a terminal run and an agent run would each see their own journal. The user
 /// profile root is not virtualized. Guarded by a per-session mutex since several ghostruns may run at once.
+///
+/// Each entry names the ghostrun that owns it, so a watchdog restores only its own parent's apps and never
+/// those of another ghostrun that is still running. Entries without an owner (<c>apps</c>, also the format
+/// of ghostrun 0.3.1 and older) are leftovers nobody restored; the next run that mutes the app repairs them.
 /// </summary>
 internal static class AudioJournal
 {
@@ -427,20 +475,68 @@ internal static class AudioJournal
     private static readonly string LegacyPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GhostRun", "audio-restore.txt");
 
-    public static bool Contains(string key) => Locked(set => set.Contains(key), write: false);
-    public static void Add(string key) => Locked(set => set.Add(key), write: true);
-    public static void Remove(string key) => Locked(set => set.Remove(key), write: true);
+    private static StringComparer Cmp => StringComparer.OrdinalIgnoreCase;
 
-    private static T Locked<T>(Func<HashSet<string>, T> action, bool write)
+    /// <summary>True if some ghostrun muted <paramref name="key"/> and has not restored it (yet).</summary>
+    public static bool Contains(string key) => Locked(j => j.Apps.Contains(key, Cmp) || j.Entries.Any(e => Cmp.Equals(e.App, key)), write: false);
+
+    /// <summary>Records that this process muted <paramref name="key"/>.</summary>
+    public static void Add(string key) => Locked(j =>
+    {
+        int me = Environment.ProcessId;
+        if (!j.Entries.Any(e => e.Pid == me && Cmp.Equals(e.App, key))) j.Entries.Add(new JournalEntry { App = key, Pid = me });
+        return true;
+    }, write: true);
+
+    /// <summary>
+    /// This process restored <paramref name="key"/>: drops its own entry and every leftover of it (ownerless, or owned
+    /// by a ghostrun that is gone). Entries of other ghostruns that are still running stay.
+    /// </summary>
+    public static void Remove(string key) => Locked(j =>
+    {
+        int me = Environment.ProcessId;
+        j.Entries.RemoveAll(e => Cmp.Equals(e.App, key) && (e.Pid == me || !IsRunning(e.Pid)));
+        j.Apps.RemoveAll(a => Cmp.Equals(a, key));
+        return true;
+    }, write: true);
+
+    /// <summary>The apps owned by <paramref name="pid"/> (a ghostrun that has exited).</summary>
+    public static List<string> OwnedBy(int pid) =>
+        Locked(j => j.Entries.Where(e => e.Pid == pid).Select(e => e.App).Distinct(Cmp).ToList(), write: false) ?? [];
+
+    /// <summary>
+    /// Drops the entries of <paramref name="pid"/>: the <paramref name="restored"/> apps are done, the others become
+    /// ownerless leftovers for the next run to repair (unless another owner still covers them).
+    /// </summary>
+    public static void ReleaseOwner(int pid, IReadOnlySet<string> restored) => Locked(j =>
+    {
+        foreach (var e in j.Entries.Where(e => e.Pid == pid).ToList())
+        {
+            j.Entries.Remove(e);
+            if (restored.Contains(e.App)) j.Apps.RemoveAll(a => Cmp.Equals(a, e.App));
+            else if (!j.Apps.Contains(e.App, Cmp)) j.Apps.Add(e.App);
+        }
+        return true;
+    }, write: true);
+
+    private static bool IsRunning(int pid)
+    {
+        nint h = Win32Process.OpenProcess(Win32Process.SYNCHRONIZE, false, (uint)pid);
+        if (h == 0) return false;
+        try { return Win32Process.WaitForSingleObject(h, 0) == Win32Process.WAIT_TIMEOUT; }
+        finally { Win32Process.CloseHandle(h); }
+    }
+
+    private static T Locked<T>(Func<JournalFile, T> action, bool write)
     {
         using var mutex = new Mutex(false, @"Local\GhostRun.AudioJournal");
         bool owned = false;
         try { owned = mutex.WaitOne(2000); } catch (AbandonedMutexException) { owned = true; } // previous owner died
         try
         {
-            var set = Read(out bool migrated);
-            T result = action(set);
-            if (write || migrated) Write(set);
+            var journal = Read(out bool migrated);
+            T result = action(journal);
+            if (write || migrated) Write(journal);
             if (migrated) TryDelete(LegacyPath);
             return result;
         }
@@ -455,28 +551,28 @@ internal static class AudioJournal
         }
     }
 
-    private static HashSet<string> Read(out bool migrated)
+    private static JournalFile Read(out bool migrated)
     {
-        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (File.Exists(FilePath))
-        {
-            var doc = JsonSerializer.Deserialize(File.ReadAllText(FilePath), JournalJson.Default.JournalFile);
-            if (doc?.Apps is { } apps) set.UnionWith(apps);
-        }
+        var journal = File.Exists(FilePath)
+            ? JsonSerializer.Deserialize(File.ReadAllText(FilePath), JournalJson.Default.JournalFile) ?? new JournalFile()
+            : new JournalFile();
         migrated = false;
         if (File.Exists(LegacyPath))
         {
-            set.UnionWith(File.ReadAllLines(LegacyPath).Where(l => l.Length > 0));
+            foreach (var line in File.ReadAllLines(LegacyPath).Where(l => l.Length > 0))
+                if (!journal.Apps.Contains(line, Cmp)) journal.Apps.Add(line);
             migrated = true;
         }
-        return set;
+        return journal;
     }
 
-    private static void Write(HashSet<string> set)
+    private static void Write(JournalFile journal)
     {
-        if (set.Count == 0) { TryDelete(FilePath); return; }
+        if (journal.Apps.Count == 0 && journal.Entries.Count == 0) { TryDelete(FilePath); return; }
         Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-        string json = JsonSerializer.Serialize(new JournalFile { Version = 1, Apps = set.Order().ToList() }, JournalJson.Default.JournalFile);
+        journal.Version = 2;
+        journal.Apps = journal.Apps.Order(Cmp).ToList();
+        string json = JsonSerializer.Serialize(journal, JournalJson.Default.JournalFile);
         string tmp = $"{FilePath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
         File.WriteAllText(tmp, json);
         File.Move(tmp, FilePath, overwrite: true);
@@ -490,8 +586,17 @@ internal static class AudioJournal
 
 internal sealed class JournalFile
 {
-    public int Version { get; set; } = 1;
+    public int Version { get; set; } = 2;
+    /// <summary>Ownerless leftovers (and the whole journal of ghostrun 0.3.1 and older).</summary>
     public List<string> Apps { get; set; } = [];
+    public List<JournalEntry> Entries { get; set; } = [];
+}
+
+internal sealed class JournalEntry
+{
+    public string App { get; set; } = "";
+    /// <summary>The ghostrun process that muted the app.</summary>
+    public int Pid { get; set; }
 }
 
 [JsonSourceGenerationOptions(WriteIndented = true, PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]

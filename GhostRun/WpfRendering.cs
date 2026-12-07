@@ -86,6 +86,10 @@ internal static class WpfRendering
         }, onError: true);
     }
 
+    /// <summary>True if the WPF journal lists <paramref name="pid"/> as an owner (used by the watchdog).</summary>
+    public static bool IsOwnedBy(int pid) =>
+        File.Exists(FilePath) && Locked(null, journal => journal?.Owners.Any(o => o.Pid == pid) == true, onError: false);
+
     private static void Restore(Journal journal, Action<string>? log, string what)
     {
         using (var key = Registry.CurrentUser.CreateSubKey(KeyPath, writable: true))

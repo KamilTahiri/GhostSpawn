@@ -6,6 +6,7 @@
 # Exit code = number of failed checks.
 param([string]$Exe = "$PSScriptRoot\..\..\GhostRun\bin\Release\net10.0\win-x64\ghostrun.exe")
 $ErrorActionPreference = 'Continue'
+$env:GHOSTRUN_NO_WATCHDOG = '1'   # this test needs the leftovers a kill leaves (the watchdog would clean them)
 Add-Type -Path "$PSScriptRoot\..\AudioSessions.cs"
 $Exe = (Resolve-Path $Exe).Path
 $root = (Resolve-Path "$PSScriptRoot\..\..").Path

@@ -151,11 +151,21 @@ with a built-in encoder. Handled along the way:
 **Audio.** ghostrun registers an `IAudioSessionNotification` on every active playback device and mutes a session as
 soon as a process in the job creates it, before the stream starts. A 500 ms poll is the safety net. Windows'
 volume mixer remembers mute per executable, so ghostrun restores each app's original state after the kill. It
-keeps a small journal in `%USERPROFILE%\.ghostrun\` (`GHOSTRUN_HOME` overrides it), so that if ghostrun is
-hard-killed, the next run repairs the leftover mute.
+keeps a small journal in `%USERPROFILE%\.ghostrun\` (`GHOSTRUN_HOME` overrides it) of the apps it has to unmute.
 Your own copies of the same app, outside ghostrun, keep their sound: a running copy is never touched, and a copy you
 start while ghostrun runs (which Windows would start muted, because it persists the mute a few seconds after it
 changes) is unmuted once when its audio session is created. If you had muted the app yourself before, it stays muted.
+
+**If ghostrun is killed** (`TerminateProcess`, an agent's tool timeout), it cannot restore anything itself. So the
+first time a run records something to undo (a muted app, or the WPF switch below), it starts a small watchdog:
+a copy of itself (`ghostrun --watchdog ...`), detached, with no console and no inherited handles, outside its job and
+outside the caller's job (where that job allows breakaway). The watchdog holds the job's audio sessions (a session
+disappears with its process unless someone holds it) and waits on ghostrun's process handle, using no CPU. When
+ghostrun exits normally, the watchdog exits too. When ghostrun was killed, it ends the job, unmutes the apps,
+restores the WPF switch, cleans the journals and exits, within about 100 ms. If ghostrun's whole process tree is
+killed at once, Windows applies that unmute about 5 seconds later, so an app started in those seconds may still
+start muted. The watchdog logs to `%USERPROFILE%\.ghostrun\watchdog.log`; `GHOSTRUN_NO_WATCHDOG=1` turns it off. If
+there is no watchdog, the next ghostrun run repairs the leftovers.
 
 The journal is not under `%LOCALAPPDATA%` on purpose: when ghostrun runs inside an MSIX-packaged app, Windows
 redirects files created there to a private per-package folder, and runs inside and outside the package would no
@@ -170,6 +180,7 @@ longer see each other's journal.
 | `GhostRun/Screenshot.cs` | Z-order composite of the hidden desktop and the PNG encoder |
 | `GhostRun/WpfRendering.cs` | WPF software rendering for `--screenshot` runs (per-user switch, journal, crash repair) |
 | `GhostRun/AudioMuter.cs` | Core Audio session muting, restore and journal |
+| `GhostRun/Watchdog.cs` | Detached `--watchdog` helper that undoes a killed run's changes |
 | `GhostRun/Native/*.cs` | P/Invoke (`LibraryImport`) and source-generated COM interfaces for desktops, jobs, processes, GDI/DWM and WASAPI |
 
 ## Known limitations
@@ -203,7 +214,7 @@ before the command starts and restores the original afterwards:
 
 - The original value and the PIDs of the ghostrun runs that need it are kept in `%USERPROFILE%\.ghostrun\wpf-render.json`.
 - Overlapping runs share it; the last one restores it.
-- After a hard kill, the next ghostrun run repairs it.
+- After a hard kill, the run's watchdog restores it (or else the next ghostrun run).
 - A value you already set to `1` is left alone.
 
 Side effect: a WPF app you start yourself while a `--screenshot` run is active also renders in software, which
@@ -221,9 +232,9 @@ is the Release build. The exit code is the number of failed checks.
 |---|---|
 | `verify.ps1` | Notepad runs on the hidden desktop: no visible window, focus never taken, exit code 124, no process left |
 | `signals-test.ps1` | Ctrl+Break exits with 130 and leaves nothing behind; a hard kill of ghostrun still kills the tree |
-| `screenshot-tests.ps1` | Exact colours from Edge; a MessageBox above its parent with no DPI bands; a screen-wide WPF window whose 5 columns and edge markers must all be present; restore and crash repair of the WPF switch |
-| `audio-test.ps1` | The wrapped app is muted by the session notification, other apps are untouched, the mute is restored, `--allow-audio` works, a hard kill is repaired, and copies of the same exe outside ghostrun (already open, started meanwhile, or muted by the user) keep their own mute state (`-SkipConcurrent` skips this ~1 min part). `-MessageBoxProbe` checks where MessageBox sounds go (it plays one sound) |
-| `cross-env\cross-env-test.ps1` | Run from inside an MSIX-packaged app's shell. A ghostrun inside and one outside the package share the audio journal and repair each other's leftovers |
+| `screenshot-tests.ps1` | Exact colours from Edge; a MessageBox above its parent with no DPI bands; a screen-wide WPF window whose 5 columns and edge markers must all be present; restore and crash repair of the WPF switch (by the watchdog, and by the next run without one) |
+| `audio-test.ps1` | The wrapped app is muted by the session notification, other apps are untouched, the mute is restored, `--allow-audio` works, a hard kill is repaired by the watchdog at once (and by the next run when there is no watchdog), and copies of the same exe outside ghostrun (already open, started meanwhile, or muted by the user) keep their own mute state (`-SkipConcurrent` skips this ~1 min part). `-MessageBoxProbe` checks where MessageBox sounds go (it plays one sound) |
+| `cross-env\cross-env-test.ps1` | Run from inside an MSIX-packaged app's shell. A ghostrun inside and one outside the package share the audio journal and repair each other's leftovers (runs with `GHOSTRUN_NO_WATCHDOG=1`) |
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tests\screenshot-tests.ps1

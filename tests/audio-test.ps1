@@ -70,30 +70,62 @@ $m = MuteOf $child
 Check ($m.Count -gt 0 -and -not ($m -contains $true)) "--allow-audio: session of pid $child is not muted ($($m -join ','))"
 $g.WaitForExit()
 
-# --- 3. ghostrun hard-killed while muted, repaired by the next run -----------------------------------
+# --- 3. ghostrun hard-killed while muted ----------------------------------------------------------------
+$journal = Join-Path $env:USERPROFILE '.ghostrun\audio-journal.json'
+# Apps in the journal: owned entries (format 2) and ownerless leftovers.
+function JournalApps { if (Test-Path $journal) { $j = Get-Content $journal -Raw | ConvertFrom-Json; @($j.apps) + @($j.entries | ForEach-Object { $_.app }) | Where-Object { $_ } } else { @() } }
+function Wait-Log([string]$file, [string]$pattern) {
+    for ($i = 0; $i -lt 100 -and -not (Select-String -Path $file -Pattern $pattern -Quiet -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 100 }
+}
+function Watchdogs { @(Get-CimInstance Win32_Process -Filter "Name='ghostrun.exe'" | Where-Object { $_.CommandLine -match '--watchdog' }) }
+Reset-PersistedUnmuted
+
+# 3a. the watchdog undoes the mute right away, without another ghostrun run
 $g = Start-Ghost @('-v', '-t', '20') "$tmp\3.txt"; $child = ChildPid "$tmp\3.txt"
-# Kill only after the mute happened (and was journaled): a fixed delay raced with a slow process start.
-for ($i = 0; $i -lt 100 -and -not (Select-String -Path "$tmp\3.txt" -Pattern "muted session of pid $child " -Quiet -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 100 }
+Wait-Log "$tmp\3.txt" 'watchdog pid \d+ started'   # it starts right after the mute is journaled
+$wdLine = Select-String -Path "$tmp\3.txt" -Pattern 'watchdog pid (\d+) started.*' | Select-Object -First 1
+Check ($wdLine -and $wdLine.Line -match 'ready') "watchdog: started and ready ($(if ($wdLine) { $wdLine.Matches[0].Value } else { 'no log line' }))"
+$wdPid = if ($wdLine) { [int]$wdLine.Matches[0].Groups[1].Value } else { 0 }
+Check (@(JournalApps | Where-Object { $_ -match 'powershell\.exe' }).Count -gt 0) "watchdog: journal entry for powershell.exe written to $journal"
+Start-Sleep -Milliseconds $PersistMs   # Windows has persisted the mute for powershell.exe by now
+Stop-Process -Id $g.Id -Force
+Start-Sleep -Milliseconds 1500
+Check (@(JournalApps | Where-Object { $_ -match 'powershell\.exe' }).Count -eq 0) "watchdog: powershell.exe entry already gone from the journal 1.5 s after the kill"
+$m = Normal-Run-Muted
+Check ($m.Count -gt 0 -and -not ($m -contains $true)) "watchdog: a normal powershell.exe started after the kill is NOT muted ($($m -join ','))"
+Check ($wdPid -gt 0 -and -not (Get-Process -Id $wdPid -ErrorAction SilentlyContinue)) "watchdog: pid $wdPid has exited"
+Check ((Watchdogs).Count -eq 0) "watchdog: no ghostrun --watchdog process left ($((Watchdogs).ProcessId -join ','))"
+Check (-not (Get-Process -Id $child -ErrorAction SilentlyContinue)) "watchdog: the wrapped pid $child was killed too"
+$wdLog = Join-Path $env:USERPROFILE '.ghostrun\watchdog.log'
+if (Test-Path $wdLog) { Get-Content $wdLog -Tail 4 | ForEach-Object { "  $_" } }
+
+# 3b. a clean exit leaves the watchdog nothing to do: it exits with ghostrun
+$g = Start-Ghost @('-v', '-t', '3') "$tmp\3b.txt"; $null = ChildPid "$tmp\3b.txt"; $g.WaitForExit()
+Start-Sleep -Milliseconds 800
+Check ((Watchdogs).Count -eq 0) "watchdog: exits together with a ghostrun that exits normally"
+
+# 3c. without a watchdog (GHOSTRUN_NO_WATCHDOG=1), the next ghostrun run repairs the leftover
+$env:GHOSTRUN_NO_WATCHDOG = '1'
+$g = Start-Ghost @('-v', '-t', '20') "$tmp\3c.txt"; $child = ChildPid "$tmp\3c.txt"
+Wait-Log "$tmp\3c.txt" "muted session of pid $child "
 Start-Sleep -Milliseconds 300
 Stop-Process -Id $g.Id -Force; Start-Sleep -Milliseconds 800
-$journal = Join-Path $env:USERPROFILE '.ghostrun\audio-journal.json'
-$entries = if (Test-Path $journal) { @((Get-Content $journal -Raw | ConvertFrom-Json).apps) } else { @() }
-Check (@($entries | Where-Object { $_ -match 'powershell\.exe' }).Count -gt 0) "hard kill: journal entry for powershell.exe written to $journal"
+Remove-Item Env:GHOSTRUN_NO_WATCHDOG
+Check (@(JournalApps | Where-Object { $_ -match 'powershell\.exe' }).Count -gt 0) "no watchdog: journal entry for powershell.exe left after the kill"
 # Resolve the (wildcard) folders first: Get-ChildItem -Recurse on a wildcard that matches nothing makes
 # Windows PowerShell walk the whole Packages tree looking for that name.
 $stray = @(Get-Item "$env:LOCALAPPDATA\GhostRun", "$env:LOCALAPPDATA\Packages\*\LocalCache\Local\GhostRun" -ErrorAction SilentlyContinue |
     ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Recurse -File -ErrorAction SilentlyContinue })
-Check ($stray.Count -eq 0) "hard kill: no journal under %LOCALAPPDATA% (real or MSIX-redirected): $($stray.FullName -join ', ')"
+Check ($stray.Count -eq 0) "no watchdog: no journal under %LOCALAPPDATA% (real or MSIX-redirected): $($stray.FullName -join ', ')"
 Start-Sleep -Milliseconds $PersistMs   # Windows persists the mute a few seconds after it changes
 $stuck = Normal-Run-Muted
-"  after TerminateProcess(ghostrun), a normal powershell.exe starts muted: $($stuck -join ',') (expected: the mute persisted)"
+"  after TerminateProcess(ghostrun) without a watchdog, a normal powershell.exe starts muted: $($stuck -join ',') (expected: the mute persisted)"
 $g = Start-Ghost @('-v', '-t', '3') "$tmp\4.txt"; $null = ChildPid "$tmp\4.txt"; $g.WaitForExit()
 Get-Content "$tmp\4.txt" | Where-Object { $_ -match 'audio: muted' } | ForEach-Object { "  $_" }
 $healed = Normal-Run-Muted
-Check ($healed.Count -gt 0 -and -not ($healed -contains $true)) "hard kill: next ghostrun run repaired the leftover mute ($($healed -join ','))"
+Check ($healed.Count -gt 0 -and -not ($healed -contains $true)) "no watchdog: next ghostrun run repaired the leftover mute ($($healed -join ','))"
 # Only this test's entry: the journal may also hold real leftovers of the user's own killed runs.
-$left = if (Test-Path $journal) { @((Get-Content $journal -Raw | ConvertFrom-Json).apps | Where-Object { $_ -match 'powershell\.exe' }) } else { @() }
-Check ($left.Count -eq 0) "hard kill: powershell.exe entry removed from the journal after the repair"
+Check (@(JournalApps | Where-Object { $_ -match 'powershell\.exe' }).Count -eq 0) "no watchdog: powershell.exe entry removed from the journal after the repair"
 
 # --- 4. the same exe inside and outside ghostrun at the same time -----------------------------------
 # Muting a session never changes other running sessions, but Windows persists the mute for the exe a few

@@ -38,6 +38,10 @@ const string Usage = """
       ghostrun -t 5 -w -s shot.png -- msedge --user-data-dir=%TEMP%\gr-edge https://example.com
     """;
 
+// Internal: the detached helper a run starts to clean up after itself if it is killed (see Watchdog.cs).
+if (args.Length == 4 && args[0] == "--watchdog" && int.TryParse(args[1], NumberStyles.None, CultureInfo.InvariantCulture, out int parentPid))
+    return Watchdog.Run(parentPid, args[2], args[3]);
+
 string? desktop = null, screenshot = null;
 TimeSpan? timeout = null;
 bool verbose = false, waitAll = false, allowAudio = false, keepGpu = false;
