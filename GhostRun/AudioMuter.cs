@@ -20,8 +20,10 @@ namespace GhostRun;
 /// executable), so a mute left behind would also silence the user's own copy of that app later
 /// (verified: mute + exit or kill, and the next normal start of the exe is muted). Therefore:
 ///  * the original state of every muted session is restored after the job has been killed: setting
-///    the mute on the expired session still updates the persisted value, and no sound can leak since
-///    the processes are already gone;
+///    the mute on the expired session usually still updates the persisted value, and no sound can leak since
+///    the processes are already gone. Because a session can expire with its process, the persisted value itself
+///    (see <see cref="PersistedMute"/>) is also cleared, and while ghostrun runs it is kept at "unmuted" for apps
+///    that were unmuted before, so even a kill of every process at once (watchdog included) leaves no mute behind;
 ///  * a journal (see <see cref="AudioJournal"/>) lists apps that are muted but not yet restored. If
 ///    ghostrun is killed before it can restore, its watchdog (see <see cref="Watchdog"/>, which runs this
 ///    class in track-only mode to hold the same sessions) restores them; failing that, the next run treats
@@ -46,6 +48,7 @@ internal sealed partial class AudioMuter
     private const int SafetyPollMs = 500;
     private const int DeviceRefreshPolls = 4; // look for new playback endpoints every ~2 s
     private const int TrackPollMs = 5000;     // track-only (watchdog): notifications do the work, a slow poll for new devices
+    private const int RegistrySettleMs = 250; // after the restore: watch Windows' persisted state for a late write of a dying session
 
     private readonly JobObject _job;
     private readonly Action<string>? _log;
@@ -98,6 +101,7 @@ internal sealed partial class AudioMuter
     public int MutedByNotification { get; private set; }
     public int MutedByEnumeration { get; private set; }
     public int OutsideUnmuted { get; private set; }
+    public int PersistedCleared { get; private set; }
 
     public void Start()
     {
@@ -138,27 +142,36 @@ internal sealed partial class AudioMuter
 
             IMMDeviceEnumerator? enumerator = null;
             int polls = 0;
+            using var store = _trackOnly ? null : PersistedMute.Watcher.TryCreate();
+            WaitHandle[] wake = store is null ? [_stop] : [_stop, store.Changed];
+            bool storeChanged = false;
             do
             {
                 try
                 {
-                    if (_trackOnly || polls++ % DeviceRefreshPolls == 0)
+                    bool refresh = _trackOnly || polls++ % DeviceRefreshPolls == 0;
+                    if (refresh)
                     {
                         enumerator ??= CreateEnumerator();
                         AttachNewEndpoints(enumerator);
                         Ready.Set();
                     }
-                    else
+                    else if (!storeChanged)
                     {
                         foreach (var m in Snapshot()) EnumerateExisting(m, "poll");
                     }
+                    if (storeChanged) store!.Arm(); // before reading it, so a change made meanwhile signals again
+                    if (!_trackOnly && (storeChanged || refresh)) GuardPersisted();
                     PruneOutside();
                 }
                 catch (Exception ex)
                 {
                     _log?.Invoke($"audio: poll failed: {ex.Message}");
                 }
-            } while (!_stop.WaitOne(_trackOnly ? TrackPollMs : SafetyPollMs));
+                int woke = WaitHandle.WaitAny(wake, _trackOnly ? TrackPollMs : SafetyPollMs);
+                if (woke == 0) break;
+                storeChanged = woke == 1;
+            } while (true);
 
             Detach();
             Restore();
@@ -167,6 +180,23 @@ internal sealed partial class AudioMuter
         {
             CoUninitialize();
         }
+    }
+
+    /// <summary>
+    /// While the job's sessions are muted, keeps the mute Windows persists for those apps at "unmuted" (see
+    /// <see cref="PersistedMute"/>): about 5 s after a mute the audio service writes it to the registry, and if every
+    /// process is then killed at once (an agent's tool timeout kills the whole tree, watchdog included) nothing could
+    /// undo it, so the user's next normal start of the app would be muted. Clearing the value does not change the
+    /// running (muted) sessions, and the service does not write it again unless the mute changes. Only apps that were
+    /// unmuted before ghostrun are guarded; an app the user had muted keeps its persisted mute.
+    /// </summary>
+    private void GuardPersisted()
+    {
+        string[] apps;
+        lock (_gate) apps = _appOriginallyMuted.Where(kv => !kv.Value).Select(kv => kv.Key).ToArray();
+        if (apps.Length == 0) return;
+        var r = PersistedMute.Unmute(apps, _log);
+        if (r.Cleared > 0) PersistedCleared += r.Cleared;
     }
 
     private static IMMDeviceEnumerator CreateEnumerator()
@@ -397,29 +427,52 @@ internal sealed partial class AudioMuter
     {
         Muted[] all;
         lock (_gate) { all = _muted.Values.ToArray(); _muted.Clear(); }
+        var cmp = StringComparer.OrdinalIgnoreCase;
         if (_trackOnly)
         {
             foreach (var m in all)
                 if (_restoreOnly?.Contains(m.AppKey) == true && m.Volume.SetMute(0, EventContext) >= 0)
                     _restoredApps.Add(m.AppKey);
+            // A tree-kill ends the processes before the watchdog wakes up; their sessions may have expired, so clear
+            // the mute Windows persisted for the apps directly as well.
+            if (_restoreOnly is { Count: > 0 } only)
+            {
+                var reg = PersistedMute.Unmute(only, _log);
+                PersistedCleared += reg.Cleared;
+                _restoredApps.UnionWith(only.Where(a => !reg.Failed.Contains(a)));
+            }
             return;
         }
         int restored = 0, failed = 0;
+        var failedApps = new HashSet<string>(cmp);
         foreach (var m in all)
         {
             int hr = m.Volume.SetMute(m.OriginallyMuted ? 1 : 0, EventContext);
-            if (hr < 0) { failed++; _log?.Invoke($"audio: restoring pid {m.Pid} failed: 0x{hr:X8}"); continue; }
+            if (hr < 0) { failed++; failedApps.Add(m.AppKey); _log?.Invoke($"audio: restoring pid {m.Pid} failed: 0x{hr:X8}"); continue; }
             restored++;
             _restoredApps.Add(m.AppKey);
         }
-        if (failed == 0)
-            foreach (var key in all.Select(m => m.AppKey).Distinct()) AudioJournal.Remove(key);
+
+        // The processes are gone, and a session can expire with them, so SetMute(false) does not always reach the
+        // mute Windows persists for the app: clear that in the registry too, and keep clearing it for a moment in case
+        // the audio service writes a dying session's (muted) state after us.
+        string[] unmute = all.Where(m => !m.OriginallyMuted).Select(m => m.AppKey).Distinct(cmp).ToArray();
+        var persisted = PersistedMute.UnmuteAndSettle(unmute, RegistrySettleMs, _log);
+        PersistedCleared += persisted.Cleared;
+        foreach (string app in unmute)
+        {
+            if (persisted.Failed.Contains(app)) failedApps.Add(app);
+            else if (failedApps.Remove(app)) _restoredApps.Add(app); // the session was gone, but the persisted state is right
+        }
+
+        foreach (var key in all.Select(m => m.AppKey).Distinct(cmp).Where(k => !failedApps.Contains(k))) AudioJournal.Remove(key);
         if (all.Length > 0)
             _log?.Invoke($"audio: restored original mute state of {restored} session(s)" + (failed > 0 ? $", {failed} failed" : "") +
                          $" (caught {MutedByNotification} by notification, {MutedByEnumeration} by enumeration" +
-                         (OutsideUnmuted > 0 ? $"; unmuted {OutsideUnmuted} session(s) outside the job)" : ")"));
-        if (failed > 0)
-            Console.Error.WriteLine($"ghostrun: audio: could not restore {failed} session(s); if an app stays muted, unmute it in the Volume mixer");
+                         (OutsideUnmuted > 0 ? $"; unmuted {OutsideUnmuted} session(s) outside the job" : "") +
+                         (PersistedCleared > 0 ? $"; cleared Windows' persisted mute {PersistedCleared} time(s)" : "") + ")");
+        if (failedApps.Count > 0)
+            Console.Error.WriteLine($"ghostrun: audio: could not restore {failedApps.Count} app(s); if an app stays muted, unmute it in the Volume mixer");
     }
 
     /// <summary>

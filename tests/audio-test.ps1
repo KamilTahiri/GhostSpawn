@@ -20,8 +20,11 @@ function Start-Ghost([string[]]$ghostArgs, [string]$errFile) {
 }
 function ChildPid([string]$errFile) {
     for ($i = 0; $i -lt 50; $i++) {
-        $m = Select-String -Path $errFile -Pattern 'CreateProcessW -> pid (\d+)' -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($m) { return [uint32]$m.Matches[0].Groups[1].Value }; Start-Sleep -Milliseconds 100
+        if (Test-Path $errFile) {
+            $m = Select-String -Path $errFile -Pattern 'CreateProcessW -> pid (\d+)' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($m) { return [uint32]$m.Matches[0].Groups[1].Value }
+        }
+        Start-Sleep -Milliseconds 100
     }
 }
 function Normal-Run-Muted {
@@ -127,6 +130,46 @@ Check ($healed.Count -gt 0 -and -not ($healed -contains $true)) "no watchdog: ne
 # Only this test's entry: the journal may also hold real leftovers of the user's own killed runs.
 Check (@(JournalApps | Where-Object { $_ -match 'powershell\.exe' }).Count -eq 0) "no watchdog: powershell.exe entry removed from the journal after the repair"
 
+# 3d. true tree-kill, as an AI agent's tool timeout does it: the agent's Job Object holding ghostrun, the wrapped app
+# (and the watchdog, where the job forbids breakaway) is terminated at once, after Windows has persisted the mute.
+# A normal copy of the exe started right away (no waiting, no further ghostrun run) must start unmuted.
+Add-Type -Path "$PSScriptRoot\TreeJob.cs"
+foreach ($breakaway in $true, $false) {
+    $tag = if ($breakaway) { 'tree-kill (watchdog breaks away)' } else { 'tree-kill (watchdog dies too)' }
+    Reset-PersistedUnmuted
+    $err = "$tmp\3d-$breakaway.txt"
+    $job = New-Object GhostRunTests.TreeJob $breakaway
+    $inner = "`"$Exe`" -v -t 60 -- powershell -NoProfile -ExecutionPolicy Bypass -File `"$fixture`" -Seconds 60"
+    $null = $job.Start("cmd.exe /d /s /c `"$inner 2>`"$err`" >`"$err.out`"`"")
+    $child = ChildPid $err
+    $m = Wait-Session $child
+    Check ($m -contains $true) "${tag}: session of pid $child is muted ($($m -join ','))"
+    Start-Sleep -Milliseconds 5000   # Windows persists the mute ~4-5 s after it changes
+    Wait-Log $err 'cleared the mute Windows persisted for powershell\.exe'
+    Check (Select-String -Path $err -Pattern 'cleared the mute Windows persisted for powershell\.exe' -Quiet) "${tag}: ghostrun reset the mute Windows persisted while the app stays muted"
+    Check ((MuteOf $child) -contains $true) "${tag}: the wrapped app is still muted after that ($((MuteOf $child) -join ','))"
+    $job.Terminate()                 # every process in the job at once
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $p = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$fixture`"", '-Seconds', '4' -WindowStyle Hidden -PassThru
+    $launchMs = $sw.ElapsedMilliseconds
+    Check ($launchMs -lt 1000) "${tag}: normal powershell.exe launched $launchMs ms after the kill (< 1 s)"
+    $m = Wait-Session $p.Id
+    Check ($m.Count -gt 0 -and -not ($m -contains $true)) "${tag}: normal powershell.exe started right after the kill is NOT muted ($($m -join ','))"
+    $p.WaitForExit(); $job.Dispose()
+    Check (-not (Get-Process -Id $child -ErrorAction SilentlyContinue)) "${tag}: wrapped pid $child was killed with the job"
+    Start-Sleep -Milliseconds 2500   # a surviving watchdog settles for 1.5 s, then exits
+    Check ((Watchdogs).Count -eq 0) "${tag}: no ghostrun --watchdog process left ($((Watchdogs).ProcessId -join ','))"
+    if ($breakaway) {
+        Check (@(JournalApps | Where-Object { $_ -match 'powershell\.exe' }).Count -eq 0) "${tag}: the watchdog removed the journal entry"
+        if (Test-Path $wdLog) { Get-Content $wdLog -Tail 3 | ForEach-Object { "  $_" } }
+    }
+}
+# Without a watchdog the killed run's journal entry stays (harmless: the persisted state is right); the next run drops it.
+$g = Start-Ghost @('-v', '-t', '3') "$tmp\3e.txt"; $null = ChildPid "$tmp\3e.txt"; $g.WaitForExit()
+Check (@(JournalApps | Where-Object { $_ -match 'powershell\.exe' }).Count -eq 0) "tree-kill: the next ghostrun run cleaned the journal"
+$m = Normal-Run-Muted
+Check ($m.Count -gt 0 -and -not ($m -contains $true)) "tree-kill: a later normal powershell.exe is NOT muted either ($($m -join ','))"
+
 # --- 4. the same exe inside and outside ghostrun at the same time -----------------------------------
 # Muting a session never changes other running sessions, but Windows persists the mute for the exe a few
 # seconds later, so a copy the user starts while ghostrun runs would start muted. ghostrun unmutes it once.
@@ -152,7 +195,7 @@ if (-not $SkipConcurrent) {
     $g.WaitForExit()
     $log6 = @(Get-Content "$tmp\6.txt")
     $log6 | Where-Object { $_ -match 'audio: (muted|unmuted|restored)' } | ForEach-Object { "  $_" }
-    Check (@($log6 | Where-Object { $_ -match "unmuted new session of pid $($late.Id) " }).Count -gt 0) "concurrent: log shows the inherited mute of pid $($late.Id) was undone (so the scenario really happened)"
+    Check (@($log6 | Where-Object { $_ -match "unmuted new session of pid $($late.Id) |cleared the mute Windows persisted for powershell\.exe" }).Count -gt 0) "concurrent: log shows the persisted/inherited mute was cleared (so the scenario really happened)"
 
     # 4d: after ghostrun exits, a new outside copy is unmuted, at once and after the persistence delay
     $now = Normal-Run-Muted

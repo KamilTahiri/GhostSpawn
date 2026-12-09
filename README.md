@@ -161,10 +161,12 @@ first time a run records something to undo (a muted app, or the WPF switch below
 a copy of itself (`ghostrun --watchdog ...`), detached, with no console and no inherited handles, outside its job and
 outside the caller's job (where that job allows breakaway). The watchdog holds the job's audio sessions (a session
 disappears with its process unless someone holds it) and waits on ghostrun's process handle, using no CPU. When
-ghostrun exits normally, the watchdog exits too. When ghostrun was killed, it ends the job, unmutes the apps,
-restores the WPF switch, cleans the journals and exits, within about 100 ms. If ghostrun's whole process tree is
-killed at once, Windows applies that unmute about 5 seconds later, so an app started in those seconds may still
-start muted. The watchdog logs to `%USERPROFILE%\.ghostrun\watchdog.log`; `GHOSTRUN_NO_WATCHDOG=1` turns it off. If
+ghostrun exits normally, the watchdog exits too. When ghostrun was killed, it unmutes the still-active sessions
+first and then ends the job, clears any persisted mute in Windows' `Audio\PolicyConfig\PropertyStore` registry key
+(which also covers a tree-kill where every process died at once), restores the WPF switch, cleans the journals and
+exits. While ghostrun runs, it also keeps Windows' persisted mute for apps it muted at "unmuted" (without affecting the
+running muted session), so even a kill of the entire job tree (watchdog included) leaves the app unmuted right away.
+The watchdog logs to `%USERPROFILE%\.ghostrun\watchdog.log`; `GHOSTRUN_NO_WATCHDOG=1` turns it off. If
 there is no watchdog, the next ghostrun run repairs the leftovers.
 
 The journal is not under `%LOCALAPPDATA%` on purpose: when ghostrun runs inside an MSIX-packaged app, Windows

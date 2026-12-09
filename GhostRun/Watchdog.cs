@@ -13,9 +13,12 @@ namespace GhostRun;
 ///    This is required: a session disappears as soon as its process dies, unless someone holds it, and only a
 ///    held session can still change the mute that Windows persists for the app;
 ///  * blocks on the parent process handle;
-///  * when the parent is gone: if it exited normally its journals are clean and the watchdog just exits. If not,
-///    it terminates the job (its own job handle kept KILL_ON_JOB_CLOSE from firing), waits until the job is
-///    empty, unmutes the parent's apps, repairs the WPF switch, and exits.
+///  * when the parent is gone: if it exited normally its journals are clean and the watchdog just exits. If not:
+///    while the job's processes still run (only ghostrun was killed), it first unmutes their still-active sessions and
+///    then terminates the job (its own job handle kept KILL_ON_JOB_CLOSE from firing); when they are gone already
+///    (the whole tree was killed at once), it unmutes the sessions it still holds. Either way it then clears the mute
+///    Windows persisted for those apps in the registry (see <see cref="PersistedMute"/>), since a session that expired
+///    with its process cannot change it any more, repairs the WPF switch, and exits.
 /// If a step fails, the journal entries stay (ownerless) and the next ghostrun run repairs them, as before.
 /// Diagnostics go to %USERPROFILE%\.ghostrun\watchdog.log, since the watchdog has no console.
 /// </summary>
@@ -23,6 +26,8 @@ internal static class Watchdog
 {
     /// <summary>Set GHOSTRUN_NO_WATCHDOG=1 to never start one (tests of the next-run repair use it).</summary>
     public static bool Disabled => Environment.GetEnvironmentVariable("GHOSTRUN_NO_WATCHDOG") is "1" or "true";
+
+    private const int RegistrySettleMs = 800; // watch briefly for a dying session's late registry write
 
     private static readonly string LogPath = Path.Combine(Path.GetDirectoryName(AudioJournal.FilePath)!, "watchdog.log");
 
@@ -53,24 +58,41 @@ internal static class Watchdog
             }
 
             Log($"ghostrun pid {parentPid} exited without cleaning up: {apps.Count} muted app(s){(wpfLeft ? ", WPF journal present" : "")}");
-            if (job is not null)
+            var appSet = new HashSet<string>(apps, StringComparer.OrdinalIgnoreCase);
+            IReadOnlySet<string> restored = new HashSet<string>();
+            if (job is not null && SafeActive(job) > 0)
             {
+                // Only ghostrun was killed, the job's processes still run: unmute while their sessions are still
+                // active, so SetMute(false) certainly reaches the state Windows persists, then end the job right away
+                // (its sound is audible for the few milliseconds in between).
+                restored = tracker?.RestoreAndStop(appSet) ?? restored;
                 try { job.Terminate(1); } catch (Exception ex) { Log($"TerminateJobObject failed: {ex.Message}"); }
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 while (SafeActive(job) > 0 && sw.ElapsedMilliseconds < 5000) Thread.Sleep(20);
-                Log($"job drained in {sw.ElapsedMilliseconds} ms, {SafeActive(job)} process(es) left");
+                Log($"unmuted {restored.Count} app(s) first, then ended the job: drained in {sw.ElapsedMilliseconds} ms, {SafeActive(job)} process(es) left");
+            }
+            else
+            {
+                // The whole tree was killed at once (an agent's tool timeout): the processes are gone already, and their
+                // sessions may have expired with them. Unmute what is still held; the registry below covers the rest.
+                restored = tracker?.RestoreAndStop(appSet) ?? restored;
             }
 
-            // Only after the kill: unmuting can no longer let any sound through.
-            var restored = tracker?.RestoreAndStop(new HashSet<string>(apps, StringComparer.OrdinalIgnoreCase))
-                           ?? new HashSet<string>();
-            AudioJournal.ReleaseOwner(parentPid, restored);
+            // Whatever happened to the sessions, clear the mute Windows persisted for the apps right away so the
+            // journal can be released immediately, then keep watching briefly in case the audio service writes a dying
+            // session's muted state after us.
+            var persisted = PersistedMute.Unmute(appSet, Log);
+            var done = new HashSet<string>(restored, StringComparer.OrdinalIgnoreCase);
+            done.UnionWith(apps.Where(a => !persisted.Failed.Contains(a)));
+            done.ExceptWith(persisted.Failed);
+            AudioJournal.ReleaseOwner(parentPid, done);
             foreach (var app in apps)
-                Log(restored.Contains(app)
-                    ? $"unmuted {app}"
-                    : $"could not unmute {app} ({(job is null ? "job already gone" : comOk ? "no session held" : "audio not ready")}); left for the next ghostrun run");
+                Log(done.Contains(app)
+                    ? $"unmuted {app}{(restored.Contains(app) ? "" : " (persisted state only: no live session)")}"
+                    : $"could not unmute {app} (clearing Windows' persisted mute failed); left for the next ghostrun run");
 
             WpfRendering.RepairIfOrphaned(Log);
+            if (appSet.Count > 0) PersistedMute.UnmuteAndSettle(appSet, RegistrySettleMs, Log);
             return 0;
         }
         catch (Exception ex)
