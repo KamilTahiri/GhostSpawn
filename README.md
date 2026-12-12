@@ -77,7 +77,7 @@ ghostrun [options] -- <command> [args...]
 | `-g`, `--keep-gpu` | With `--screenshot`: leave WPF hardware rendering on (see [WPF apps](#wpf-apps-and-gpu-rendering)). |
 | `-a`, `--allow-audio` | Do not mute the command's audio (muted by default). |
 | `-v`, `--verbose` | Log the Win32 calls, desktop name, PIDs, windows on the hidden desktop, audio and cleanup steps to stderr. |
-| `-d`, `--desktop <name>` | Desktop name (default `GhostRun_<pid>`); an existing desktop with that name is reused. |
+| `-d`, `--desktop <name>` | Desktop name (default `GhostRun_<pid>_<guid>`, unique per run); an existing desktop with that name is reused, so parallel runs must not pass the same name. |
 | `-h`, `--help` | Show help. |
 
 If you leave out `--`, the first argument that is not an option starts the command.
@@ -120,8 +120,28 @@ ghostrun -t 15 -w -s page.png -- msedge --user-data-dir=$env:TEMP\gr-edge --no-f
 Add `--inprivate` (Edge) when you check page colours. Even a fresh Edge profile signs in with the Windows account and
 shows a "sync" dialog that dims the page. Chrome works the same way, without `--inprivate`. Delete the profile folder afterwards.
 
-**For AI coding agents.** Tell the agent to wrap every GUI launch in `ghostrun -t <sec>`, and to read the PNG
-from `-s` to check the UI. Its windows then no longer pop up over your work, and a forgotten app can't keep running.
+## Using with AI coding agents
+
+An agent that runs your app to check its work opens windows over yours, takes focus, and can leave a forgotten app
+running. Put a rule like this at the **top** of the agent's instructions (`CLAUDE.md`, `AGENTS.md`, Cursor rules):
+
+```markdown
+## GUI launches: use ghostrun (mandatory)
+- Every command that opens a window runs as `ghostrun -t <sec> [-w] [-s shot.png] -- <command>`: GUI apps,
+  Electron/WinForms/WPF apps, non-headless browsers, UI tests, and scripts that launch an app at the end
+  (install or deploy scripts included). Always pass `-t`.
+- Check the UI by reading the PNG from `-s`, or drive it from inside the same ghostrun run (Playwright/CDP,
+  UI Automation, the app's own test API). Mouse/keyboard tools that act on the visible screen cannot reach it.
+- Browsers need a fresh `--user-data-dir` (Edge: also `--inprivate`), or they open in the user's own browser.
+- Prefer a real headless mode (Playwright, Puppeteer) where the tool has one.
+- Running anything on the visible desktop requires asking the user first, naming the app and why.
+  Project instructions that say "open the app" or "check the real window" do not count as that permission.
+```
+
+Instructions are advisory: a project's own instructions ("verify in the real window"), a script whose last step
+launches the app, or a screen-control tool can still lead an agent past the rule. To enforce it mechanically, add a
+`PreToolUse` hook (for example in Claude Code's `settings.json`) on the shell tools that returns *ask* or *deny* when
+a command starts a known GUI executable without `ghostrun`, and on screen-control tools.
 
 ## How it works
 
@@ -130,7 +150,7 @@ from `-s` to check the UI. Its windows then no longer pop up over your work, and
 2. **Job object.** A job with `KILL_ON_JOB_CLOSE` and `DIE_ON_UNHANDLED_EXCEPTION`. If ghostrun dies in any way,
    Task Manager and `TerminateProcess` included, the kernel closes the handle and kills every process in the job.
    No crash dialog can wait for a click that nobody can give.
-3. **Process.** `CreateProcessW(CREATE_SUSPENDED)` with `lpDesktop = "WinSta0\GhostRun_<pid>"`. The std handles are
+3. **Process.** `CreateProcessW(CREATE_SUSPENDED)` with `lpDesktop = "WinSta0\GhostRun_<pid>_<guid>"`. The std handles are
    passed with `STARTF_USESTDHANDLES` and restricted with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, so no other
    ghostrun handle leaks into the child tree.
 4. **Assign, then resume.** `AssignProcessToJobObject` runs before `ResumeThread`, so the child can't start a
@@ -155,6 +175,15 @@ keeps a small journal in `%USERPROFILE%\.ghostrun\` (`GHOSTRUN_HOME` overrides i
 Your own copies of the same app, outside ghostrun, keep their sound: a running copy is never touched, and a copy you
 start while ghostrun runs (which Windows would start muted, because it persists the mute a few seconds after it
 changes) is unmuted once when its audio session is created. If you had muted the app yourself before, it stays muted.
+A process of another ghostrun run is not "your own copy": every run publishes its job in `%USERPROFILE%\.ghostrun\runs\`
+before its command starts, and parallel runs of the same app leave each other's processes alone.
+
+**Parallel runs.** Each run has its own desktop (`GhostRun_<pid>_<guid>`) and job, so its windows and screenshot
+never mix with another run's. The shared journals (`audio-journal.json`, `wpf-render.json`) are only read and
+changed under a named mutex (an abandoned one is taken over; a run never writes without it), written to a temp file,
+flushed and renamed into place, and a journal that does not parse is moved aside instead of blocking later runs.
+Each entry names the ghostrun that owns it (PID plus start time, so a reused PID is never mistaken for it), so a
+run or watchdog only undoes its own changes.
 
 **If ghostrun is killed** (`TerminateProcess`, an agent's tool timeout), it cannot restore anything itself. So the
 first time a run records something to undo (a muted app, or the WPF switch below), it starts a small watchdog:
@@ -183,6 +212,8 @@ longer see each other's journal.
 | `GhostRun/WpfRendering.cs` | WPF software rendering for `--screenshot` runs (per-user switch, journal, crash repair) |
 | `GhostRun/AudioMuter.cs` | Core Audio session muting, restore and journal |
 | `GhostRun/Watchdog.cs` | Detached `--watchdog` helper that undoes a killed run's changes |
+| `GhostRun/JournalStore.cs` | Mutex-guarded, atomic reads and writes of the shared journals |
+| `GhostRun/ParallelRuns.cs` | Published jobs of active runs, so parallel runs tell each other's processes from the user's |
 | `GhostRun/Native/*.cs` | P/Invoke (`LibraryImport`) and source-generated COM interfaces for desktops, jobs, processes, GDI/DWM and WASAPI |
 
 ## Known limitations
@@ -203,6 +234,18 @@ longer see each other's journal.
   PowerShell 7.3+ for such arguments. In `.cmd`/`.bat` commands, `%`, `^` and `&` are still interpreted by `cmd`.
 - **Desktop heap.** Each desktop uses session desktop heap. Hundreds of ghostrun instances running at the same
   time can exhaust it.
+- **DWM composition cannot be tested.** DWM composes only the active desktop, so whatever depends on the composed
+  screen behaves differently on a hidden one: `BitBlt` from the screen DC captures nothing useful, and
+  `SetWindowDisplayAffinity` (`WDA_MONITOR`, `WDA_EXCLUDEFROMCAPTURE`) has no composed output to exclude a window
+  from. Test those on the visible desktop.
+- **No input from outside.** A hidden desktop never receives input. Global `SendInput`, game-engine Raw Input, and
+  UI-clicking scripts or screen-control tools running on your normal desktop cannot reach its windows. Drive the app
+  through an in-app test API, or run the UI automation (Playwright/CDP, UI Automation) as part of the same
+  `ghostrun` invocation, so it lives on the hidden desktop too.
+- **Parallel runs** of independent apps are fully isolated (own desktop, job, screenshot, audio state). Two limits
+  remain: single-instance apps (Chrome or Edge without a separate `--user-data-dir`) still hand off to an instance
+  that is already running, and the WPF `DisableHWAcceleration` switch is per user, so while any `-s` run is active
+  every WPF app the user starts renders in software (the last `-s` run to finish restores it).
 
 ### WPF apps and GPU rendering
 
@@ -236,6 +279,7 @@ is the Release build. The exit code is the number of failed checks.
 | `signals-test.ps1` | Ctrl+Break exits with 130 and leaves nothing behind; a hard kill of ghostrun still kills the tree |
 | `screenshot-tests.ps1` | Exact colours from Edge; a MessageBox above its parent with no DPI bands; a screen-wide WPF window whose 5 columns and edge markers must all be present; restore and crash repair of the WPF switch (by the watchdog, and by the next run without one) |
 | `audio-test.ps1` | The wrapped app is muted by the session notification, other apps are untouched, the mute is restored, `--allow-audio` works, a hard kill is repaired by the watchdog at once (and by the next run when there is no watchdog), and copies of the same exe outside ghostrun (already open, started meanwhile, or muted by the user) keep their own mute state (`-SkipConcurrent` skips this ~1 min part). `-MessageBoxProbe` checks where MessageBox sounds go (it plays one sound) |
+| `parallel-test.ps1` | Three `-s` WPF runs at once, each a window of its own colour: three distinct desktops, every PNG holds only its own window, `DisableHWAcceleration` stays set until the last run exits and is then restored. Three audio-muted runs of the same exe at once, one hard-killed: none unmutes another's app, the journal stays valid under concurrent reads with every live run's entry, and afterwards no entry, watchdog, temp file or published run is left and the app is unmuted |
 | `cross-env\cross-env-test.ps1` | Run from inside an MSIX-packaged app's shell. A ghostrun inside and one outside the package share the audio journal and repair each other's leftovers (runs with `GHOSTRUN_NO_WATCHDOG=1`) |
 
 ```powershell

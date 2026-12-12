@@ -15,7 +15,8 @@ const string Usage = """
     Options:
       -v, --verbose          Log Win32 calls, desktop name, PIDs and exit codes to stderr
       -t, --timeout <sec>    Kill the whole process tree after <sec> seconds (exit code 124)
-      -d, --desktop <name>   Desktop name (default: GhostRun_<pid>); an existing one is reused
+      -d, --desktop <name>   Desktop name (default: GhostRun_<pid>_<guid>, unique per run); an
+                             existing one is reused, so parallel runs must not share a name
       -w, --wait-all         Keep running until every process in the tree has exited,
                              not just the main one (e.g. for `cmd /c start app.exe`)
       -s, --screenshot <png> Before the processes are killed, save the hidden desktop as a PNG

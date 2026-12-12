@@ -64,6 +64,7 @@ internal sealed partial class AudioMuter
     private readonly Dictionary<string, bool> _appOriginallyMuted = new(StringComparer.OrdinalIgnoreCase); // by app key
     private readonly Dictionary<string, Outside> _outside = new();     // sessions outside the job, by session instance id
     private readonly HashSet<uint> _userMutedPids = new();             // outside processes seen muted: leave them as they are
+    private readonly Dictionary<uint, bool> _otherRunPids = new();     // outside pids: true = a process of another ghostrun run
     private int _pollRound;
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private Thread? _thread;
@@ -348,6 +349,7 @@ internal sealed partial class AudioMuter
     /// </summary>
     private void HandleOutside(IAudioSessionControl2 session, uint pid, string via)
     {
+        if (IsOtherRun(pid)) return;
         session.GetSessionInstanceIdentifier(out nint instPtr);
         string? instance = TakeString(instPtr);
         if (instance is null) return;
@@ -386,6 +388,19 @@ internal sealed partial class AudioMuter
             _log?.Invoke($"audio: unmuted new session of pid {pid} ({ShortApp(appKey)}, outside the job) at +{_clock.ElapsedMilliseconds} ms: " +
                          "it inherited the mute Windows persisted for the app");
         }
+    }
+
+    /// <summary>
+    /// A process of another ghostrun run that is muting the same app is neither the user's copy nor ours: leave it to
+    /// that run. Decided once per pid: a run publishes its job before its command starts, so the answer cannot change.
+    /// </summary>
+    private bool IsOtherRun(uint pid)
+    {
+        lock (_gate) { if (_otherRunPids.TryGetValue(pid, out bool known)) return known; }
+        bool other = ParallelRuns.IsInOtherRun(pid);
+        lock (_gate) _otherRunPids[pid] = other;
+        if (other) _log?.Invoke($"audio: pid {pid} belongs to another ghostrun run: left to that run");
+        return other;
     }
 
     /// <summary>
@@ -518,11 +533,7 @@ internal sealed partial class AudioMuter
 /// </summary>
 internal static class AudioJournal
 {
-    public static string FilePath { get; } = Path.Combine(
-        Environment.GetEnvironmentVariable("GHOSTRUN_HOME") is { Length: > 0 } home
-            ? home
-            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ghostrun"),
-        "audio-journal.json");
+    public static string FilePath { get; } = Path.Combine(JournalStore.Folder, "audio-journal.json");
 
     /// <summary>The previous location (ghostrun 0.1): migrated once, then deleted.</summary>
     private static readonly string LegacyPath = Path.Combine(
@@ -537,7 +548,7 @@ internal static class AudioJournal
     public static void Add(string key) => Locked(j =>
     {
         int me = Environment.ProcessId;
-        if (!j.Entries.Any(e => e.Pid == me && Cmp.Equals(e.App, key))) j.Entries.Add(new JournalEntry { App = key, Pid = me });
+        if (!j.Entries.Any(e => e.Pid == me && Cmp.Equals(e.App, key))) j.Entries.Add(new JournalEntry { App = key, Pid = me, Start = SelfStart.Value });
         return true;
     }, write: true);
 
@@ -548,7 +559,7 @@ internal static class AudioJournal
     public static void Remove(string key) => Locked(j =>
     {
         int me = Environment.ProcessId;
-        j.Entries.RemoveAll(e => Cmp.Equals(e.App, key) && (e.Pid == me || !IsRunning(e.Pid)));
+        j.Entries.RemoveAll(e => Cmp.Equals(e.App, key) && (e.Pid == me || !IsRunning(e)));
         j.Apps.RemoveAll(a => Cmp.Equals(a, key));
         return true;
     }, write: true);
@@ -572,43 +583,61 @@ internal static class AudioJournal
         return true;
     }, write: true);
 
-    private static bool IsRunning(int pid)
+    private static readonly Lazy<long> SelfStart = new(() => StartTicks(Environment.ProcessId) ?? 0);
+
+    /// <summary>True if the ghostrun that owns <paramref name="e"/> still runs; the start time guards against PID reuse.</summary>
+    private static bool IsRunning(JournalEntry e)
     {
-        nint h = Win32Process.OpenProcess(Win32Process.SYNCHRONIZE, false, (uint)pid);
+        nint h = Win32Process.OpenProcess(Win32Process.SYNCHRONIZE, false, (uint)e.Pid);
         if (h == 0) return false;
-        try { return Win32Process.WaitForSingleObject(h, 0) == Win32Process.WAIT_TIMEOUT; }
+        try
+        {
+            if (Win32Process.WaitForSingleObject(h, 0) != Win32Process.WAIT_TIMEOUT) return false;
+            return e.Start == 0 || StartTicks(e.Pid) is not { } now || now == e.Start; // 0: entry of ghostrun 0.3.3 or older
+        }
         finally { Win32Process.CloseHandle(h); }
     }
 
-    private static T Locked<T>(Func<JournalFile, T> action, bool write)
+    private static long? StartTicks(int pid)
     {
-        using var mutex = new Mutex(false, @"Local\GhostRun.AudioJournal");
-        bool owned = false;
-        try { owned = mutex.WaitOne(2000); } catch (AbandonedMutexException) { owned = true; } // previous owner died
         try
         {
-            var journal = Read(out bool migrated);
-            T result = action(journal);
-            if (write || migrated) Write(journal);
-            if (migrated) TryDelete(LegacyPath);
-            return result;
+            using var p = Process.GetProcessById(pid);
+            return p.StartTime.ToUniversalTime().Ticks;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The whole read-modify-write runs under the mutex (see <see cref="JournalStore"/>): concurrent runs and watchdogs
+    /// each add or drop only their own entries, and none of them can overwrite another's update with a stale copy.
+    /// </summary>
+    private static T Locked<T>(Func<JournalFile, T> action, bool write)
+    {
+        try
+        {
+            return JournalStore.WithLock(@"Local\GhostRun.AudioJournal", () =>
+            {
+                var journal = Read(out bool migrated);
+                T result = action(journal);
+                if (write || migrated) Write(journal);
+                if (migrated) TryDelete(LegacyPath);
+                return result;
+            });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TimeoutException)
         {
             Console.Error.WriteLine($"ghostrun: audio journal {FilePath}: {ex.Message}");
             return default!;
-        }
-        finally
-        {
-            if (owned) mutex.ReleaseMutex();
         }
     }
 
     private static JournalFile Read(out bool migrated)
     {
-        var journal = File.Exists(FilePath)
-            ? JsonSerializer.Deserialize(File.ReadAllText(FilePath), JournalJson.Default.JournalFile) ?? new JournalFile()
-            : new JournalFile();
+        var journal = JournalStore.Read(FilePath, JournalJson.Default.JournalFile, null) ?? new JournalFile();
         migrated = false;
         if (File.Exists(LegacyPath))
         {
@@ -625,15 +654,12 @@ internal static class AudioJournal
         Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
         journal.Version = 2;
         journal.Apps = journal.Apps.Order(Cmp).ToList();
-        string json = JsonSerializer.Serialize(journal, JournalJson.Default.JournalFile);
-        string tmp = $"{FilePath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
-        File.WriteAllText(tmp, json);
-        File.Move(tmp, FilePath, overwrite: true);
+        JournalStore.Write(FilePath, journal, JournalJson.Default.JournalFile);
     }
 
     private static void TryDelete(string path)
     {
-        try { if (File.Exists(path)) File.Delete(path); } catch (IOException) { }
+        try { JournalStore.Delete(path); } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
 }
 
@@ -650,6 +676,8 @@ internal sealed class JournalEntry
     public string App { get; set; } = "";
     /// <summary>The ghostrun process that muted the app.</summary>
     public int Pid { get; set; }
+    /// <summary>Start time (UTC ticks) of that process, so a reused PID is not mistaken for it; 0 in older journals.</summary>
+    public long Start { get; set; }
 }
 
 [JsonSourceGenerationOptions(WriteIndented = true, PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]

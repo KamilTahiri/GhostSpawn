@@ -25,18 +25,17 @@ internal static class WpfRendering
     private const string KeyPath = @"Software\Microsoft\Avalon.Graphics";
     private const string ValueName = "DisableHWAcceleration";
 
-    public static string FilePath { get; } = Path.Combine(
-        Environment.GetEnvironmentVariable("GHOSTRUN_HOME") is { Length: > 0 } home
-            ? home
-            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ghostrun"),
-        "wpf-render.json");
+    public static string FilePath { get; } = Path.Combine(JournalStore.Folder, "wpf-render.json");
 
     /// <summary>Switches WPF to software rendering for this run. Returns true if this process must call <see cref="Release"/>.</summary>
     public static bool Acquire(Action<string>? log) => Locked(log, journal =>
     {
         var me = Owner.Self();
-        if (journal is not null && journal.Owners.Count > 0)
+        if (journal is not null)
         {
+            // Another run switched it (or one that died before restoring): the value is ours, the journal holds the
+            // user's original. Join it; never read the current value as "the original" here.
+            journal.Owners.RemoveAll(o => o.Pid == me.Pid || !o.IsAlive());
             journal.Owners.Add(me);
             Write(journal);
             log?.Invoke($"wpf: software rendering already on for another ghostrun run (pids {string.Join(',', journal.Owners.Select(o => o.Pid))})");
@@ -101,40 +100,29 @@ internal static class WpfRendering
         log?.Invoke($"wpf: {what} HKCU\\{KeyPath}\\{ValueName} {(journal.Original is { } o ? $"= {o}" : "removed (was not set)")}");
     }
 
+    /// <summary>
+    /// Every read-modify-write of the journal AND of the registry value happens under the mutex, so two runs can never
+    /// both see "no owners" and both record the value they just set as the original.
+    /// </summary>
     private static bool Locked(Action<string>? log, Func<Journal?, bool> action, bool onError)
     {
-        using var mutex = new Mutex(false, @"Local\GhostRun.WpfRender");
-        bool owned = false;
-        try { owned = mutex.WaitOne(2000); } catch (AbandonedMutexException) { owned = true; } // previous owner died
         try
         {
-            Journal? journal = File.Exists(FilePath)
-                ? JsonSerializer.Deserialize(File.ReadAllText(FilePath), WpfJournalJson.Default.Journal)
-                : null;
-            return action(journal);
+            return JournalStore.WithLock(@"Local\GhostRun.WpfRender",
+                () => action(JournalStore.Read(FilePath, WpfJournalJson.Default.Journal, log)));
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or System.Security.SecurityException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TimeoutException or System.Security.SecurityException)
         {
             Console.Error.WriteLine($"ghostrun: WPF render switch ({FilePath}): {ex.Message}");
             return onError;
         }
-        finally
-        {
-            if (owned) mutex.ReleaseMutex();
-        }
     }
 
-    private static void Write(Journal journal)
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-        string tmp = $"{FilePath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(journal, WpfJournalJson.Default.Journal));
-        File.Move(tmp, FilePath, overwrite: true);
-    }
+    private static void Write(Journal journal) => JournalStore.Write(FilePath, journal, WpfJournalJson.Default.Journal);
 
     private static void TryDelete(string path)
     {
-        try { if (File.Exists(path)) File.Delete(path); } catch (IOException) { }
+        try { JournalStore.Delete(path); } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
 
     internal sealed class Journal

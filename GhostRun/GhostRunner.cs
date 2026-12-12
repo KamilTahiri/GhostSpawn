@@ -38,6 +38,7 @@ internal sealed unsafe class GhostRunner
     private SuspendedProcess? _process;
     private AudioMuter? _audio;
     private bool _wpfSoftware;
+    private IDisposable? _registration;
     private bool _cleanedUp;
     private readonly string _jobName = $@"Local\GhostRun.Job.{Environment.ProcessId}.{Guid.NewGuid():N}";
     private readonly object _watchdogLock = new();
@@ -60,12 +61,16 @@ internal sealed unsafe class GhostRunner
             if (_options.ScreenshotPath is not null && !_options.KeepGpu)
                 _wpfSoftware = WpfRendering.Acquire(_options.Verbose ? Log : null); // before the command can start a WPF renderer
 
-            string desktopName = _options.DesktopName ?? $"GhostRun_{Environment.ProcessId}";
+            // PID + random part: a desktop outlives its creator while any process still holds a handle to it, so a PID
+            // alone could reopen a dead run's desktop, and a parallel run's windows would then bleed into this capture.
+            string desktopName = _options.DesktopName ?? $"GhostRun_{Environment.ProcessId}_{Guid.NewGuid():N}";
             _desktop = HiddenDesktop.Create(desktopName);
             Log($"CreateDesktopW(\"{desktopName}\", GENERIC_ALL) -> 0x{_desktop.DangerousHandle:X} ({_desktop.FullName})");
 
             _job = JobObject.CreateKillOnClose(_jobName);
             Log($"CreateJobObjectW(\"{_jobName}\") -> 0x{_job.DangerousHandle:X} (KILL_ON_JOB_CLOSE | DIE_ON_UNHANDLED_EXCEPTION)");
+            // Before the command starts: parallel runs must recognise its processes as another run's, not the user's.
+            _registration = ParallelRuns.Register(_jobName, _options.Verbose ? Log : null);
             if (_wpfSoftware) StartWatchdog("WPF render switch");
 
             var (app, commandLine) = CommandLineBuilder.Build(_options.Command);
@@ -225,6 +230,7 @@ internal sealed unsafe class GhostRunner
                     Log("job handle closed");
                 }
                 _process?.Dispose();
+                _registration?.Dispose();
                 ReleaseWpf(); // after the kill, and also when the run failed before the job existed
 
                 if (_desktop is not null)
@@ -240,6 +246,7 @@ internal sealed unsafe class GhostRunner
                 try { _job?.Terminate(1); } catch { }
                 try { _audio?.RestoreAndStop(); } catch { }
                 try { ReleaseWpf(); } catch { }
+                _registration?.Dispose();
                 _job?.Dispose();
                 _desktop?.Dispose();
             }

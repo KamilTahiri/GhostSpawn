@@ -48,6 +48,7 @@ internal static class Watchdog
             Signal(readyEvent);
 
             if (parent != 0) Win32Process.WaitForSingleObject(parent, Win32Process.INFINITE); // 0% CPU until the parent exits
+            ParallelRuns.Withdraw(parentPid); // a clean exit already did; a killed run could not
 
             var apps = AudioJournal.OwnedBy(parentPid);
             bool wpfLeft = WpfRendering.IsOwnedBy(parentPid);
