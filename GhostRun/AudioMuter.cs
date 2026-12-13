@@ -49,6 +49,7 @@ internal sealed partial class AudioMuter
     private const int DeviceRefreshPolls = 4; // look for new playback endpoints every ~2 s
     private const int TrackPollMs = 5000;     // track-only (watchdog): notifications do the work, a slow poll for new devices
     private const int RegistrySettleMs = 250; // after the restore: watch Windows' persisted state for a late write of a dying session
+    private const int CommitTimeoutMs = 8000; // the audio service commits ~5 s after a change; never wait longer than this
 
     private readonly JobObject _job;
     private readonly Action<string>? _log;
@@ -95,6 +96,10 @@ internal sealed partial class AudioMuter
         _onJournaled = onJournaled;
     }
 
+    /// <summary>Normal mode: called on the restore, once the sessions of the killed processes have expired and before
+    /// they are unmuted (ghostrun lets its watchdog go there, so that its own release is the last one).</summary>
+    public Action? BeforeRestore { get; set; }
+
     /// <summary>Set once every playback endpoint has been enumerated and is being watched.</summary>
     public ManualResetEventSlim Ready { get; } = new(false);
 
@@ -121,8 +126,10 @@ internal sealed partial class AudioMuter
         _restoreOnly = onlyApps;
         _stopping = true;
         _stop.Set();
-        if (!_thread.Join(TimeSpan.FromSeconds(5)))
-            Console.Error.WriteLine("ghostrun: audio: restore did not finish within 5 s");
+        // Bounded by the waits inside Restore: processes gone, sessions expired, the registry settle and the commit.
+        int limitMs = ExitWaitMs + ExpiryWaitMs + RegistrySettleMs + CommitTimeoutMs + 2000;
+        if (!_thread.Join(limitMs))
+            Console.Error.WriteLine($"ghostrun: audio: restore did not finish within {limitMs / 1000} s");
         _thread = null;
         return _restoredApps;
     }
@@ -443,6 +450,10 @@ internal sealed partial class AudioMuter
         Muted[] all;
         lock (_gate) { all = _muted.Values.ToArray(); _muted.Clear(); }
         var cmp = StringComparer.OrdinalIgnoreCase;
+        // Both ghostrun and the watchdog restore only after the job's processes were killed: wait for them to be gone
+        // (the job counts them out before they are), then for their sessions to expire.
+        var dead = all.Select(m => m.Pid).Distinct().Where(pid => WaitGone(pid, ExitWaitMs)).ToHashSet();
+        AwaitExpired(all, dead);
         if (_trackOnly)
         {
             foreach (var m in all)
@@ -460,6 +471,10 @@ internal sealed partial class AudioMuter
         }
         int restored = 0, failed = 0;
         var failedApps = new HashSet<string>(cmp);
+        // Apps whose process died while ghostrun had their session muted: the audio service recorded them as muted.
+        string[] diedMuted = all.Where(m => !m.OriginallyMuted && dead.Contains(m.Pid)).Select(m => m.AppKey).Distinct(cmp).ToArray();
+        if (all.Length > 0) BeforeRestore?.Invoke();
+        DateTime unmutedAt = DateTime.UtcNow;
         foreach (var m in all)
         {
             int hr = m.Volume.SetMute(m.OriginallyMuted ? 1 : 0, EventContext);
@@ -467,6 +482,7 @@ internal sealed partial class AudioMuter
             restored++;
             _restoredApps.Add(m.AppKey);
         }
+        ReleaseSessions(all);
 
         // The processes are gone, and a session can expire with them, so SetMute(false) does not always reach the
         // mute Windows persists for the app: clear that in the registry too, and keep clearing it for a moment in case
@@ -479,6 +495,13 @@ internal sealed partial class AudioMuter
             if (persisted.Failed.Contains(app)) failedApps.Add(app);
             else if (failedApps.Remove(app)) _restoredApps.Add(app); // the session was gone, but the persisted state is right
         }
+        // The unmute of those expired sessions reaches a new copy of the app only at the audio service's next commit
+        // (~5 s), or when the last process holding the session (this one or the watchdog) lets go of it, which races a
+        // copy started right after ghostrun exits. Wait for the commit, so that ghostrun's exit means "restored".
+        string[] pending = diedMuted.Where(a => !failedApps.Contains(a)).ToArray();
+        // Measured: releasing the last reference alone leaves 7 of 15 copies started right after ghostrun muted; with
+        // this wait, none. So the wait stays, even though ghostrun now releases last.
+        if (pending.Length > 0) PersistedMute.WaitForCommit(pending, unmutedAt, CommitTimeoutMs, _log);
 
         foreach (var key in all.Select(m => m.AppKey).Distinct(cmp).Where(k => !failedApps.Contains(k))) AudioJournal.Remove(key);
         if (all.Length > 0)
@@ -488,6 +511,61 @@ internal sealed partial class AudioMuter
                          (PersistedCleared > 0 ? $"; cleared Windows' persisted mute {PersistedCleared} time(s)" : "") + ")");
         if (failedApps.Count > 0)
             Console.Error.WriteLine($"ghostrun: audio: could not restore {failedApps.Count} app(s); if an app stays muted, unmute it in the Volume mixer");
+    }
+
+    /// <summary>
+    /// Before restoring the session of a process that has died: waits until the audio service reports the session as
+    /// expired, i.e. it has processed the death.
+    ///
+    /// Measured on Windows 11 (2026-12-12): when a session's process dies, the audio service records the session's mute
+    /// at that moment as the state the app's next session starts with. That happens asynchronously. A SetMute(false)
+    /// that arrives before it is overwritten by the death's "muted", and the next normal start of the app is muted. A
+    /// SetMute(false) after it is kept, and takes effect at the service's next commit (see PersistedMute.WaitForCommit).
+    /// Sessions of processes that still run are never expired and are not waited for.
+    /// </summary>
+    private void AwaitExpired(Muted[] sessions, HashSet<uint> dead)
+    {
+        var sw = Stopwatch.StartNew();
+        int waited = 0;
+        foreach (var m in sessions)
+        {
+            if (!dead.Contains(m.Pid)) continue;
+            var control = (IAudioSessionControl2)(object)m.Volume;
+            while (control.GetState(out int state) >= 0 && state != AudioSessionStateExpired && sw.ElapsedMilliseconds < ExpiryWaitMs)
+            {
+                waited++;
+                Thread.Sleep(5);
+            }
+        }
+        if (waited > 0) _log?.Invoke($"audio: waited {sw.ElapsedMilliseconds} ms for the audio service to expire the sessions of the killed processes");
+    }
+
+    /// <summary>
+    /// Drops this process's references to the restored sessions right after their unmute. For an expired session the
+    /// audio service applies the state when the last reference goes away (once ghostrun has let its watchdog go, this
+    /// is it), instead of at its next commit. The session wrappers from notifications and enumerations that are no
+    /// longer referenced are collected as well.
+    /// </summary>
+    private static void ReleaseSessions(Muted[] sessions)
+    {
+        foreach (var m in sessions)
+            if ((object)m.Volume is ComObject com) com.FinalRelease();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+    }
+
+    private const int AudioSessionStateExpired = 2;
+    private const int ExpiryWaitMs = 3000;
+    private const int ExitWaitMs = 3000;
+
+    /// <summary>True once process <paramref name="pid"/> has exited (or cannot be found), waiting up to <paramref name="ms"/>.</summary>
+    private static bool WaitGone(uint pid, int ms)
+    {
+        nint h = Win32Process.OpenProcess(Win32Process.SYNCHRONIZE, false, pid);
+        if (h == 0) return true;
+        try { return Win32Process.WaitForSingleObject(h, (uint)ms) != Win32Process.WAIT_TIMEOUT; }
+        finally { Win32Process.CloseHandle(h); }
     }
 
     /// <summary>

@@ -104,6 +104,29 @@ namespace GhostRunTests
             return changed;
         }
 
+        static readonly List<IAudioSessionControl2> held = new List<IAudioSessionControl2>();
+
+        /// <summary>Keeps references to every session of <paramref name="pid"/> (they then outlive the process); returns how many.</summary>
+        public static int Hold(uint pid)
+        {
+            ForEachSession((s, p) => { if (p == pid) held.Add(s); });
+            return held.Count;
+        }
+
+        /// <summary>SetMute on every held session (see <see cref="Hold"/>); returns the HRESULTs.</summary>
+        public static int[] SetMuteHeld(bool mute)
+        {
+            var hr = new List<int>();
+            foreach (var s in held) { Guid ctx = Guid.Empty; hr.Add(((ISimpleAudioVolume)s).SetMute(mute ? 1 : 0, ref ctx)); }
+            return hr.ToArray();
+        }
+
+        public static void ReleaseHeld()
+        {
+            foreach (var s in held) Marshal.FinalReleaseComObject(s);
+            held.Clear();
+        }
+
         /// <summary>Gives every session of <paramref name="pid"/> the grouping GUID <paramref name="grouping"/>; returns how many.</summary>
         public static int SetGrouping(uint pid, Guid grouping)
         {

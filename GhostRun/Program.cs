@@ -40,8 +40,8 @@ const string Usage = """
     """;
 
 // Internal: the detached helper a run starts to clean up after itself if it is killed (see Watchdog.cs).
-if (args.Length == 4 && args[0] == "--watchdog" && int.TryParse(args[1], NumberStyles.None, CultureInfo.InvariantCulture, out int parentPid))
-    return Watchdog.Run(parentPid, args[2], args[3]);
+if (args.Length is 4 or 5 && args[0] == "--watchdog" && int.TryParse(args[1], NumberStyles.None, CultureInfo.InvariantCulture, out int parentPid))
+    return Watchdog.Run(parentPid, args[2], args[3], args.Length == 5 ? args[4] : null);
 
 string? desktop = null, screenshot = null;
 TimeSpan? timeout = null;

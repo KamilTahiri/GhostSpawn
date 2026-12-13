@@ -43,6 +43,9 @@ internal sealed unsafe class GhostRunner
     private readonly string _jobName = $@"Local\GhostRun.Job.{Environment.ProcessId}.{Guid.NewGuid():N}";
     private readonly object _watchdogLock = new();
     private bool _watchdogStarted;
+    private EventWaitHandle? _watchdogRelease; // set on a normal shutdown: the watchdog exits (see ReleaseWatchdog)
+    private nint _watchdogProcess;
+    private uint _watchdogPid;
 
     public GhostRunner(GhostRunOptions options) => _options = options;
 
@@ -122,10 +125,15 @@ internal sealed unsafe class GhostRunner
             try
             {
                 string ready = $@"Local\GhostRun.WatchdogReady.{Guid.NewGuid():N}";
+                string release = $@"Local\GhostRun.WatchdogRelease.{Guid.NewGuid():N}";
                 using var readyEvent = new EventWaitHandle(false, EventResetMode.ManualReset, ready);
+                _watchdogRelease = new EventWaitHandle(false, EventResetMode.ManualReset, release);
                 string exe = Environment.ProcessPath ?? throw new InvalidOperationException("own path unknown");
-                string cmd = $"{CommandLineBuilder.Quote(exe)} --watchdog {Environment.ProcessId} {CommandLineBuilder.Quote(_jobName)} {CommandLineBuilder.Quote(ready)}";
+                string cmd = $"{CommandLineBuilder.Quote(exe)} --watchdog {Environment.ProcessId} {CommandLineBuilder.Quote(_jobName)} " +
+                             $"{CommandLineBuilder.Quote(ready)} {CommandLineBuilder.Quote(release)}";
                 uint pid = DetachedProcess.Start(exe, cmd, out bool brokeAway);
+                _watchdogProcess = Win32Process.OpenProcess(Win32Process.SYNCHRONIZE, false, pid);
+                _watchdogPid = pid;
                 bool ok = readyEvent.WaitOne(3000);
                 Log($"watchdog pid {pid} started for {reason} ({(brokeAway ? "outside our job" : "breakaway not allowed: inside the caller's job")}), " +
                     (ok ? "ready" : "not ready after 3 s"));
@@ -134,6 +142,33 @@ internal sealed unsafe class GhostRunner
             {
                 Console.Error.WriteLine($"ghostrun: could not start the watchdog ({ex.Message}); if ghostrun is killed, the next run repairs the audio");
             }
+        }
+    }
+
+    /// <summary>
+    /// Normal shutdown, after the job's processes are gone and their audio sessions expired: lets the watchdog exit and
+    /// waits until it has, so that it no longer holds the job's audio sessions. Then ghostrun's own release, right after
+    /// its unmute, is the last one, which makes the audio service apply the unmute before ghostrun returns.
+    /// If ghostrun is killed after this point, the journal entries stay and the next run repairs them.
+    /// </summary>
+    private void ReleaseWatchdog()
+    {
+        lock (_watchdogLock)
+        {
+            if (_watchdogRelease is null) return;
+            _watchdogRelease.Set();
+            if (_watchdogProcess != 0)
+            {
+                var sw = Stopwatch.StartNew();
+                uint r = Win32Process.WaitForSingleObject(_watchdogProcess, 3000);
+                Log(r == Win32Process.WAIT_TIMEOUT
+                    ? $"watchdog pid {_watchdogPid} did not exit within 3 s after its release"
+                    : $"watchdog pid {_watchdogPid} released, exited after {sw.ElapsedMilliseconds} ms");
+                Win32Process.CloseHandle(_watchdogProcess);
+                _watchdogProcess = 0;
+            }
+            _watchdogRelease.Dispose();
+            _watchdogRelease = null;
         }
     }
 
@@ -224,7 +259,10 @@ internal sealed unsafe class GhostRunner
                         while (SafeActive(_job) > 0 && sw.ElapsedMilliseconds < 5000) Thread.Sleep(10);
                         Log($"job drained in {sw.ElapsedMilliseconds} ms, {SafeActive(_job)} process(es) left");
                     }
+                    // The WPF switch first: the audio restore below lets the watchdog go, which would otherwise repair it.
+                    ReleaseWpf();
                     // After the kill: restoring the original mute state cannot let any sound through now.
+                    if (_audio is not null) _audio.BeforeRestore = ReleaseWatchdog;
                     _audio?.RestoreAndStop();
                     _job.Dispose();
                     Log("job handle closed");

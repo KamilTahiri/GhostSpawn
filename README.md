@@ -190,13 +190,41 @@ first time a run records something to undo (a muted app, or the WPF switch below
 a copy of itself (`ghostrun --watchdog ...`), detached, with no console and no inherited handles, outside its job and
 outside the caller's job (where that job allows breakaway). The watchdog holds the job's audio sessions (a session
 disappears with its process unless someone holds it) and waits on ghostrun's process handle, using no CPU. When
-ghostrun exits normally, the watchdog exits too. When ghostrun was killed, it unmutes the still-active sessions
-first and then ends the job, clears any persisted mute in Windows' `Audio\PolicyConfig\PropertyStore` registry key
-(which also covers a tree-kill where every process died at once), restores the WPF switch, cleans the journals and
-exits. While ghostrun runs, it also keeps Windows' persisted mute for apps it muted at "unmuted" (without affecting the
-running muted session), so even a kill of the entire job tree (watchdog included) leaves the app unmuted right away.
-The watchdog logs to `%USERPROFILE%\.ghostrun\watchdog.log`; `GHOSTRUN_NO_WATCHDOG=1` turns it off. If
-there is no watchdog, the next ghostrun run repairs the leftovers.
+ghostrun exits normally, ghostrun lets the watchdog go before it restores the audio, so that ghostrun itself holds
+the sessions last. When ghostrun was killed, the watchdog ends the job if it still runs (the app dies muted, so
+nothing is heard), waits until the processes are gone, unmutes their sessions (see below), clears any persisted mute
+in Windows' `Audio\PolicyConfig\PropertyStore` registry key, restores the WPF switch, cleans the journals and exits. The watchdog logs to `%USERPROFILE%\.ghostrun\watchdog.log`;
+`GHOSTRUN_NO_WATCHDOG=1` turns it off. If there is no watchdog, the next ghostrun run repairs the leftovers.
+
+**Where Windows keeps an app's mute, and what that means for a tree-kill.** A new audio session of an app starts with
+the mute Windows remembers for that executable. Measured on Windows 11:
+
+- *Older builds* keep it in the `PropertyStore` registry key (value `5` of the app's entry), written ~5 s after a
+  change. ghostrun keeps that value at "unmuted" while it runs, so even a kill of the whole tree (watchdog included)
+  leaves the app unmuted.
+- *Windows 11 build 26200 (measured December 2026)* keeps it in the audio service's memory instead, and nothing
+  outside the service can change the remembered state. Value `5` is written with a mute only when the service first
+  creates the app's entry (an exe it has never seen); ghostrun clears it, and does not take its own write for the
+  service's commit described next. A process that dies with its session muted
+  is remembered as muted at once. An unmute of the expired session is kept only once the service has expired it, and
+  reaches new sessions only at the service's next commit, which rewrites the app's `PropertyStore` entry. Releasing
+  every reference to the session does not apply it reliably: with ghostrun holding the last reference and releasing
+  it right after the unmute (its watchdog let go first), 7 of 15 copies started right after ghostrun still came up
+  muted. So ghostrun and the watchdog wait until the killed processes are gone and their sessions expired, unmute
+  them, and wait for that commit before they exit: once ghostrun (normal exit) or the watchdog (after a kill) has
+  exited, a new copy of the app starts unmuted.
+- **Exit wait:** on such a build, a run whose app opened an audio session takes **up to ~6 s longer to exit** while
+  ghostrun waits for that commit (often only milliseconds, when a commit was already due; the wait is capped at 8 s).
+  Runs whose app never played audio (most GUI and WebView2 apps) exit without it. `-a` (no muting) skips it too.
+- **Rapid restarts of one exe:** the service applies these changes asynchronously, ~5 s after each one, per
+  executable path. When the same exe is muted, killed and restarted many times within seconds, a commit still due
+  from an earlier run can land after a later one has started. `audio-test.ps1` therefore runs each section with its
+  own copy of a small test app (`<section>_<guid>.exe`); measured that way, 10 of 10 suites passed every check, the
+  post-kill checks included (with one shared `powershell.exe`, about 1 in 5 suites had failed).
+- On those builds, a kill of the *entire* tree, watchdog included (a job that forbids breakaway), leaves no process
+  that could unmute the app: a copy started right after it starts muted, until the next ghostrun run of that app
+  (which repairs it from the journal) or until you unmute it in the Volume mixer. This is a limit of Windows, not a
+  race; `audio-test.ps1` reports that copy as `INFO` and asserts the repair.
 
 The journal is not under `%LOCALAPPDATA%` on purpose: when ghostrun runs inside an MSIX-packaged app, Windows
 redirects files created there to a private per-package folder, and runs inside and outside the package would no
@@ -278,7 +306,7 @@ is the Release build. The exit code is the number of failed checks.
 | `verify.ps1` | Notepad runs on the hidden desktop: no visible window, focus never taken, exit code 124, no process left |
 | `signals-test.ps1` | Ctrl+Break exits with 130 and leaves nothing behind; a hard kill of ghostrun still kills the tree |
 | `screenshot-tests.ps1` | Exact colours from Edge; a MessageBox above its parent with no DPI bands; a screen-wide WPF window whose 5 columns and edge markers must all be present; restore and crash repair of the WPF switch (by the watchdog, and by the next run without one) |
-| `audio-test.ps1` | The wrapped app is muted by the session notification, other apps are untouched, the mute is restored, `--allow-audio` works, a hard kill is repaired by the watchdog at once (and by the next run when there is no watchdog), and copies of the same exe outside ghostrun (already open, started meanwhile, or muted by the user) keep their own mute state (`-SkipConcurrent` skips this ~1 min part). `-MessageBoxProbe` checks where MessageBox sounds go (it plays one sound) |
+| `audio-test.ps1` | Runs a small silent test app it compiles (`tests\fixtures\SilencePlayer.cs`), one uniquely named copy per section, removed afterwards with Windows' audio entries for it. The wrapped app is muted by the session notification, other apps are untouched, the mute is restored, `--allow-audio` works, a hard kill is repaired by the watchdog (a copy started once it has exited is unmuted) and by the next run when there is no watchdog, a tree-kill with and without a surviving watchdog (see "Where Windows keeps an app's mute"), and copies of the same exe outside ghostrun (already open, started meanwhile, or muted by the user) keep their own mute state (`-SkipConcurrent` skips this ~1 min part). `-MessageBoxProbe` checks where MessageBox sounds go (it plays one sound) |
 | `parallel-test.ps1` | Three `-s` WPF runs at once, each a window of its own colour: three distinct desktops, every PNG holds only its own window, `DisableHWAcceleration` stays set until the last run exits and is then restored. Three audio-muted runs of the same exe at once, one hard-killed: none unmutes another's app, the journal stays valid under concurrent reads with every live run's entry, and afterwards no entry, watchdog, temp file or published run is left and the app is unmuted |
 | `cross-env\cross-env-test.ps1` | Run from inside an MSIX-packaged app's shell. A ghostrun inside and one outside the package share the audio journal and repair each other's leftovers (runs with `GHOSTRUN_NO_WATCHDOG=1`) |
 

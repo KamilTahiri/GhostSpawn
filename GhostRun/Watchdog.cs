@@ -13,12 +13,14 @@ namespace GhostRun;
 ///    This is required: a session disappears as soon as its process dies, unless someone holds it, and only a
 ///    held session can still change the mute that Windows persists for the app;
 ///  * blocks on the parent process handle;
+///  * on a normal shutdown the parent sets the release event once its processes are gone, and the watchdog exits at
+///    once (dropping its session references), so the parent is the last holder when it unmutes;
 ///  * when the parent is gone: if it exited normally its journals are clean and the watchdog just exits. If not:
-///    while the job's processes still run (only ghostrun was killed), it first unmutes their still-active sessions and
-///    then terminates the job (its own job handle kept KILL_ON_JOB_CLOSE from firing); when they are gone already
-///    (the whole tree was killed at once), it unmutes the sessions it still holds. Either way it then clears the mute
-///    Windows persisted for those apps in the registry (see <see cref="PersistedMute"/>), since a session that expired
-///    with its process cannot change it any more, repairs the WPF switch, and exits.
+///    while the job's processes still run (only ghostrun was killed), it ends the job first, still muted (its own job
+///    handle kept KILL_ON_JOB_CLOSE from firing), so both kill paths continue the same way: wait until the processes
+///    have exited and their sessions expired, unmute the sessions it still holds, clear the mute Windows persisted for
+///    those apps in the registry (see <see cref="PersistedMute"/>), repair the WPF switch, wait for the audio service
+///    to commit the unmute, and exit.
 /// If a step fails, the journal entries stay (ownerless) and the next ghostrun run repairs them, as before.
 /// Diagnostics go to %USERPROFILE%\.ghostrun\watchdog.log, since the watchdog has no console.
 /// </summary>
@@ -28,14 +30,21 @@ internal static class Watchdog
     public static bool Disabled => Environment.GetEnvironmentVariable("GHOSTRUN_NO_WATCHDOG") is "1" or "true";
 
     private const int RegistrySettleMs = 800; // watch briefly for a dying session's late registry write
+    private const int CommitTimeoutMs = 12000; // the audio service commits ~5 s after a change; never wait forever
 
     private static readonly string LogPath = Path.Combine(Path.GetDirectoryName(AudioJournal.FilePath)!, "watchdog.log");
 
-    public static int Run(int parentPid, string jobName, string readyEvent)
+    /// <param name="releaseEvent">Set by a ghostrun that is shutting down normally, once its processes are gone: the
+    /// watchdog then exits at once, which releases every reference it holds to the job's audio sessions. ghostrun waits
+    /// for that before it unmutes, so ghostrun holds the last reference, and its own release is what makes the audio
+    /// service apply the unmute (see AudioMuter.ReleaseSessions). Optional, for command lines of older ghostruns.</param>
+    public static int Run(int parentPid, string jobName, string readyEvent, string? releaseEvent = null)
     {
         nint parent = Win32Process.OpenProcess(Win32Process.SYNCHRONIZE | Win32Process.PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)parentPid);
         JobObject? job = JobObject.Open(jobName);
         AudioMuter? tracker = null;
+        EventWaitHandle? release = null;
+        if (releaseEvent is not null && !EventWaitHandle.TryOpenExisting(releaseEvent, out release)) release = null;
         bool comOk = false;
         try
         {
@@ -47,7 +56,13 @@ internal static class Watchdog
             }
             Signal(readyEvent);
 
-            if (parent != 0) Win32Process.WaitForSingleObject(parent, Win32Process.INFINITE); // 0% CPU until the parent exits
+            if (parent != 0)
+            {
+                // 0% CPU until the parent exits or releases us.
+                using var parentExit = new ManualResetEvent(false) { SafeWaitHandle = new Microsoft.Win32.SafeHandles.SafeWaitHandle(parent, ownsHandle: false) };
+                WaitHandle[] waits = release is null ? [parentExit] : [parentExit, release];
+                if (WaitHandle.WaitAny(waits) == 1) return 0; // released: the process exit drops our session references
+            }
             ParallelRuns.Withdraw(parentPid); // a clean exit already did; a killed run could not
 
             var apps = AudioJournal.OwnedBy(parentPid);
@@ -60,24 +75,21 @@ internal static class Watchdog
 
             Log($"ghostrun pid {parentPid} exited without cleaning up: {apps.Count} muted app(s){(wpfLeft ? ", WPF journal present" : "")}");
             var appSet = new HashSet<string>(apps, StringComparer.OrdinalIgnoreCase);
-            IReadOnlySet<string> restored = new HashSet<string>();
             if (job is not null && SafeActive(job) > 0)
             {
-                // Only ghostrun was killed, the job's processes still run: unmute while their sessions are still
-                // active, so SetMute(false) certainly reaches the state Windows persists, then end the job right away
-                // (its sound is audible for the few milliseconds in between).
-                restored = tracker?.RestoreAndStop(appSet) ?? restored;
+                // Only ghostrun was killed, the job's processes still run. End them first, still muted (so nothing is
+                // heard), the same way a tree-kill ends them: on Windows 11 26200 an unmute only sticks once the audio
+                // service has finished the session of a process that died, and an unmute just before the kill did not
+                // always reach a copy started right after (measured: 2 of 10 runs). One order for both paths.
                 try { job.Terminate(1); } catch (Exception ex) { Log($"TerminateJobObject failed: {ex.Message}"); }
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 while (SafeActive(job) > 0 && sw.ElapsedMilliseconds < 5000) Thread.Sleep(20);
-                Log($"unmuted {restored.Count} app(s) first, then ended the job: drained in {sw.ElapsedMilliseconds} ms, {SafeActive(job)} process(es) left");
+                Log($"ended the job first: drained in {sw.ElapsedMilliseconds} ms, {SafeActive(job)} process(es) left");
             }
-            else
-            {
-                // The whole tree was killed at once (an agent's tool timeout): the processes are gone already, and their
-                // sessions may have expired with them. Unmute what is still held; the registry below covers the rest.
-                restored = tracker?.RestoreAndStop(appSet) ?? restored;
-            }
+            // The processes are gone (or going): the restore waits until they have exited and their sessions expired,
+            // then unmutes the sessions it still holds; the registry below covers builds that persist the mute there.
+            DateTime unmutedAt = DateTime.UtcNow;
+            IReadOnlySet<string> restored = tracker?.RestoreAndStop(appSet) ?? new HashSet<string>();
 
             // Whatever happened to the sessions, clear the mute Windows persisted for the apps right away so the
             // journal can be released immediately, then keep watching briefly in case the audio service writes a dying
@@ -94,6 +106,10 @@ internal static class Watchdog
 
             WpfRendering.RepairIfOrphaned(Log);
             if (appSet.Count > 0) PersistedMute.UnmuteAndSettle(appSet, RegistrySettleMs, Log);
+            // A process that dies muted makes the audio service record the app as muted at once, and an unmute of its
+            // expired session only takes effect at the service's next commit (~5 s; see PersistedMute). Stay until that
+            // commit, so that "the watchdog has exited" means "the next start of the app is unmuted".
+            if (restored.Count > 0) PersistedMute.WaitForCommit(appSet, unmutedAt, CommitTimeoutMs, Log);
             return 0;
         }
         catch (Exception ex)
@@ -103,6 +119,7 @@ internal static class Watchdog
         }
         finally
         {
+            release?.Dispose();
             job?.Dispose();
             if (parent != 0) Win32Process.CloseHandle(parent);
         }
