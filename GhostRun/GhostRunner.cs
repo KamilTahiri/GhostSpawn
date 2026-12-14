@@ -14,11 +14,12 @@ internal sealed record GhostRunOptions(
     bool Verbose,
     string? ScreenshotPath = null,
     bool AllowAudio = false,
-    bool KeepGpu = false);
+    bool KeepGpu = false,
+    bool NoTray = false);
 
 /// <summary>
 /// Runs a command on a private, never-switched-to desktop inside a kill-on-close Job Object.
-/// Exit code: the child's exit code; 124 on --timeout; 130 on Ctrl+C / Ctrl+Break / console close.
+/// Exit code: the child's exit code; 124 on --timeout; 130 on Ctrl+C / Ctrl+Break / console close / a stop from the tray.
 /// </summary>
 internal sealed unsafe class GhostRunner
 {
@@ -39,6 +40,7 @@ internal sealed unsafe class GhostRunner
     private AudioMuter? _audio;
     private bool _wpfSoftware;
     private IDisposable? _registration;
+    private EventWaitHandle? _stop; // set by the tray icon's Stop (see TrayIcon)
     private InstanceCheck? _instance;
     private long _resumedAt;
     private int? _mainExitCode;          // set once the main process has exited
@@ -76,12 +78,17 @@ internal sealed unsafe class GhostRunner
 
             _job = JobObject.CreateKillOnClose(_jobName);
             Log($"CreateJobObjectW(\"{_jobName}\") -> 0x{_job.DangerousHandle:X} (KILL_ON_JOB_CLOSE | DIE_ON_UNHANDLED_EXCEPTION)");
-            // Before the command starts: parallel runs must recognise its processes as another run's, not the user's.
-            _registration = ParallelRuns.Register(_jobName, _options.Verbose ? Log : null);
-            if (_wpfSoftware) StartWatchdog("WPF render switch");
-
             var (app, commandLine) = CommandLineBuilder.Build(_options.Command);
             Log($"command line: {commandLine}" + (app is null ? "" : $"  [image: {app}]"));
+
+            // The stop event exists before the run is published, so the tray never lists a run it cannot stop.
+            _stop = new EventWaitHandle(false, EventResetMode.ManualReset,
+                ParallelRuns.StopEventName(Environment.ProcessId, ParallelRuns.OwnStartTicks));
+            // Before the command starts: parallel runs must recognise its processes as another run's, not the user's.
+            bool tray = !_options.NoTray && !TrayIcon.DisabledByEnvironment;
+            _registration = ParallelRuns.Register(_jobName, Path.GetFileName(_options.Command[0]), noTray: !tray, _options.Verbose ? Log : null);
+            if (tray) TrayIcon.EnsureRunning(_options.Verbose ? Log : null);
+            if (_wpfSoftware) StartWatchdog("WPF render switch");
 
             _process = SuspendedProcess.Start(app, commandLine, _desktop.FullName, _options.Verbose ? Log : null);
             try
@@ -197,11 +204,12 @@ internal sealed unsafe class GhostRunner
             return left <= 0 ? 0 : (uint)Math.Min(left * 1000 / Stopwatch.Frequency, Win32Process.INFINITE - 1);
         }
 
-        nint* handles = stackalloc nint[2];
+        nint* handles = stackalloc nint[3];
         handles[0] = _process!.ProcessHandle;
         handles[1] = _cancel.SafeWaitHandle.DangerousGetHandle();
+        handles[2] = _stop!.SafeWaitHandle.DangerousGetHandle();
 
-        uint result = Win32Process.WaitForMultipleObjects(2, handles, false, Remaining());
+        uint result = Win32Process.WaitForMultipleObjects(3, handles, false, Remaining());
         switch (result)
         {
             case Win32Process.WAIT_OBJECT_0:
@@ -209,6 +217,8 @@ internal sealed unsafe class GhostRunner
             case Win32Process.WAIT_OBJECT_0 + 1:
                 Log($"{_cancelReason ?? "cancel"} received, terminating job");
                 return ExitInterrupted;
+            case Win32Process.WAIT_OBJECT_0 + 2:
+                return Stopped();
             case Win32Process.WAIT_TIMEOUT:
                 Log($"timeout after {_options.Timeout!.Value.TotalSeconds:0.###}s, terminating job");
                 return ExitTimeout;
@@ -233,15 +243,23 @@ internal sealed unsafe class GhostRunner
                     Log($"timeout with {active} process(es) still in the job, terminating job");
                     return ExitTimeout;
                 }
-                if (_cancel.WaitOne((int)slice))
+                int signaled = WaitHandle.WaitAny([_cancel, _stop], (int)slice);
+                if (signaled == 0)
                 {
                     Log($"{_cancelReason ?? "cancel"} received, terminating job");
                     return ExitInterrupted;
                 }
+                if (signaled == 1) return Stopped();
             }
             Log("--wait-all: job is empty");
         }
         return exitCode;
+    }
+
+    private int Stopped()
+    {
+        Console.Error.WriteLine("ghostrun: stop requested from the tray icon; ending the command");
+        return ExitInterrupted;
     }
 
     /// <summary>Kill the job, wait for it to drain, close job + desktop. Idempotent, thread-safe.</summary>
@@ -280,6 +298,7 @@ internal sealed unsafe class GhostRunner
                 FinishInstanceCheck(); // also when the run failed before the job could be checked above
                 _process?.Dispose();
                 _registration?.Dispose();
+                _stop?.Dispose();
                 ReleaseWpf(); // after the kill, and also when the run failed before the job existed
 
                 if (_desktop is not null)

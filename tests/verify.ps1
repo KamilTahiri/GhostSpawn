@@ -10,6 +10,7 @@ param(
     [string[]]$Extra = @('--wait-all')
 )
 $ErrorActionPreference = 'Stop'
+$env:GHOSTRUN_NO_TRAY = '1'   # no notification-area icon for these runs (tray-test.ps1 covers it)
 
 Add-Type @'
 using System; using System.Runtime.InteropServices; using System.Collections.Generic;

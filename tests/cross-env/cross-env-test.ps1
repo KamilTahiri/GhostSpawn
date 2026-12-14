@@ -6,6 +6,7 @@
 # Exit code = number of failed checks.
 param([string]$Exe = "$PSScriptRoot\..\..\GhostRun\bin\Release\net10.0\win-x64\ghostrun.exe")
 $ErrorActionPreference = 'Continue'
+$env:GHOSTRUN_NO_TRAY = '1'   # no notification-area icon for these runs (tray-test.ps1 covers it)
 $env:GHOSTRUN_NO_WATCHDOG = '1'   # this test needs the leftovers a kill leaves (the watchdog would clean them)
 Add-Type -Path "$PSScriptRoot\..\AudioSessions.cs"
 $Exe = (Resolve-Path $Exe).Path
@@ -82,7 +83,8 @@ else {
 
 # 3. inside: sees the outside entry and repairs it
 Check ((Test-Path $journal) -and (Get-Content $journal -Raw) -match 'powershell\.exe') 'inside sees the journal entry written by the outside kill'
-$log = & $Exe -v -t 3 -- powershell -NoProfile -ExecutionPolicy Bypass -File $fixture -Seconds 6 2>&1 | ForEach-Object { "$_" }
+# -t 10: powershell.exe needs 2-4 s (more under load) to open its audio session; a shorter run can end before it.
+$log = & $Exe -v -t 10 -- powershell -NoProfile -ExecutionPolicy Bypass -File $fixture -Seconds 12 2>&1 | ForEach-Object { "$_" }
 $log | Where-Object { $_ -match 'audio: muted' } | ForEach-Object { "  inside: $_" }
 Check (@($log | Where-Object { $_ -match 'originally unmuted' }).Count -gt 0) 'inside run treated powershell.exe as originally unmuted (journal honoured)'
 Check (-not ((Test-Path $journal) -and (Get-Content $journal -Raw) -match 'powershell\.exe')) 'inside repair removed the powershell.exe journal entry'

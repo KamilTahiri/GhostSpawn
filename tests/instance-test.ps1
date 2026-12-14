@@ -11,6 +11,7 @@ param(
     [string]$Exe = "$PSScriptRoot\..\GhostRun\bin\Release\net10.0\win-x64\ghostrun.exe"
 )
 $ErrorActionPreference = 'Continue'
+$env:GHOSTRUN_NO_TRAY = '1'   # no notification-area icon for these runs (tray-test.ps1 covers it)
 $Exe = (Resolve-Path $Exe).Path
 $work = Join-Path ([IO.Path]::GetTempPath()) "ghostrun-instance-$PID"
 New-Item -ItemType Directory -Force $work | Out-Null

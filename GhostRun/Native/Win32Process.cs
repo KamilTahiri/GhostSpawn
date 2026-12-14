@@ -282,7 +282,8 @@ internal static unsafe class DetachedProcess
     /// this process is in (CREATE_BREAKAWAY_FROM_JOB), so killing us or our job does not kill it. Where the
     /// job forbids breakaway, it is started inside that job instead. Returns the pid.
     /// </summary>
-    public static uint Start(string exe, string commandLine, out bool brokeAway)
+    /// <param name="desktop">Desktop to start it on (e.g. WinSta0\Default); null: the caller's.</param>
+    public static uint Start(string exe, string commandLine, out bool brokeAway, string? desktop = null)
     {
         char[] cmd = new char[commandLine.Length + 1];
         commandLine.CopyTo(0, cmd, 0, commandLine.Length);
@@ -298,7 +299,9 @@ internal static unsafe class DetachedProcess
             fixed (char* app = exe)
             fixed (char* c = cmd)
             fixed (char* d = dir)
+            fixed (char* desk = desktop)
             {
+                si.StartupInfo.lpDesktop = (nint)desk;
                 ok = Win32Process.CreateProcess(app, c, 0, 0, bInheritHandles: false, flags, 0, d, &si, &pi);
             }
             if (ok)

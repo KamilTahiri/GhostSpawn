@@ -11,6 +11,7 @@ param(
 # Not 'Stop': in Windows PowerShell 5.1, 2>&1 on a native exe turns every stderr line (Edge logs some)
 # into a terminating error.
 $ErrorActionPreference = 'Continue'
+$env:GHOSTRUN_NO_TRAY = '1'   # no notification-area icon for these runs (tray-test.ps1 covers it)
 Add-Type -AssemblyName System.Drawing
 $Exe = (Resolve-Path $Exe).Path
 $work = Join-Path ([IO.Path]::GetTempPath()) "ghostrun-shot-tests-$PID"

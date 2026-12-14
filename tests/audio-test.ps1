@@ -10,6 +10,7 @@ param(
     [switch]$SkipConcurrent   # skip section 4 (two copies of the same exe, ~1 min)
 )
 $ErrorActionPreference = 'Continue'
+$env:GHOSTRUN_NO_TRAY = '1'   # no notification-area icon for these runs (tray-test.ps1 covers it)
 Add-Type -Path "$PSScriptRoot\AudioSessions.cs"
 $Exe = (Resolve-Path $Exe).Path
 $failed = 0

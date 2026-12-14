@@ -26,6 +26,7 @@ const string Usage = """
       -g, --keep-gpu         With --screenshot: leave WPF hardware rendering alone
       -a, --allow-audio      Do not mute the command's audio (muted by default; the original
                              mute state of each app is restored when ghostrun exits)
+          --no-tray          Do not show the notification-area icon for this run
       -h, --help             Show this help
 
     stdin/stdout/stderr stay attached to this terminal. GUI windows of the command and all of
@@ -34,6 +35,9 @@ const string Usage = """
     If the same exe already runs outside ghostrun, stderr gets "ghostrun: warning: already-running"
     (and "likely-handoff" if the command then exits 0 within 10 s without a window), since that
     copy may take the launch over. GHOSTRUN_NO_INSTANCE_WARNING=1 turns this off.
+    While runs are active, a ghost icon in the notification area lists them; its menu can stop
+    one or all (that run then cleans up and exits with 130). It goes away with the last run.
+    --no-tray or GHOSTRUN_NO_TRAY=1 turns it off.
 
     Examples:
       ghostrun -- notepad.exe
@@ -42,13 +46,16 @@ const string Usage = """
       ghostrun -t 5 -w -s shot.png -- msedge --user-data-dir=%TEMP%\gr-edge https://example.com
     """;
 
+// Internal: the notification-area icon that runs start on demand (see TrayIcon.cs).
+if (args is ["--tray"]) return TrayIcon.Run();
+
 // Internal: the detached helper a run starts to clean up after itself if it is killed (see Watchdog.cs).
 if (args.Length is 4 or 5 && args[0] == "--watchdog" && int.TryParse(args[1], NumberStyles.None, CultureInfo.InvariantCulture, out int parentPid))
     return Watchdog.Run(parentPid, args[2], args[3], args.Length == 5 ? args[4] : null);
 
 string? desktop = null, screenshot = null;
 TimeSpan? timeout = null;
-bool verbose = false, waitAll = false, allowAudio = false, keepGpu = false;
+bool verbose = false, waitAll = false, allowAudio = false, keepGpu = false, noTray = false;
 List<string>? command = null;
 
 for (int i = 0; i < args.Length; i++)
@@ -71,6 +78,9 @@ for (int i = 0; i < args.Length; i++)
             break;
         case "-g" or "--keep-gpu":
             keepGpu = true;
+            break;
+        case "--no-tray":
+            noTray = true;
             break;
         case "-w" or "--wait-all":
             waitAll = true;
@@ -100,7 +110,7 @@ if (command is null || command.Count == 0) return Fail("no command given");
 
 try
 {
-    return new GhostRunner(new GhostRunOptions(command, desktop, timeout, waitAll, verbose, screenshot, allowAudio, keepGpu)).Run();
+    return new GhostRunner(new GhostRunOptions(command, desktop, timeout, waitAll, verbose, screenshot, allowAudio, keepGpu, noTray)).Run();
 }
 catch (Win32Exception ex)
 {

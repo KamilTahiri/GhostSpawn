@@ -11,35 +11,78 @@ namespace GhostRun;
 /// once, each would take the other's wrapped process for such a copy and unmute it. So every run publishes its job name
 /// in %USERPROFILE%\.ghostrun\runs\&lt;pid&gt;.&lt;start&gt;.job before its command starts, and a run checks an outside process
 /// against the jobs listed there. Files of runs that are gone (killed) are deleted by whoever finds them.
+///
+/// Next to it, &lt;pid&gt;.&lt;start&gt;.info names the command (for the tray icon's menu, see <see cref="TrayIcon"/>; a second
+/// line "no-tray" keeps a run started with --no-tray out of the icon's list and lifetime), and every
+/// run owns the named event <see cref="StopEventName"/>: setting it asks that run to end its command and clean up as
+/// on a timeout. The .job format is unchanged, so ghostrun 0.3.x runs still read it.
 /// </summary>
 internal static class ParallelRuns
 {
     private static readonly string Folder = Path.Combine(JournalStore.Folder, "runs");
 
-    /// <summary>Publishes this run's job; dispose to withdraw it. Never throws: without it only the safeguard is lost.</summary>
-    public static IDisposable Register(string jobName, Action<string>? log)
+    /// <summary>A run that is active right now, as the tray icon lists it.</summary>
+    public sealed record RunInfo(int OwnerPid, long StartTicks, string Command, bool NoTray = false)
     {
-        string path = Path.Combine(Folder, $"{Environment.ProcessId}.{StartTicks(Environment.ProcessId) ?? 0}.job");
+        public string StopEvent => StopEventName(OwnerPid, StartTicks);
+        public DateTime StartedUtc => new(StartTicks, DateTimeKind.Utc);
+    }
+
+    /// <summary>Start time of this ghostrun process, as used in its entry's file name and its stop event's name.</summary>
+    public static long OwnStartTicks { get; } = StartTicks(Environment.ProcessId) ?? 0;
+
+    /// <summary>Name of the event that asks run <paramref name="ownerPid"/> to stop (Local\: this session only).</summary>
+    public static string StopEventName(int ownerPid, long startTicks) => $@"Local\GhostRun.Stop.{ownerPid}.{startTicks}";
+
+    /// <summary>Publishes this run's job; dispose to withdraw it. Never throws: without it only the safeguard is lost.</summary>
+    /// <param name="command">What the tray menu shows for this run (the program's file name).</param>
+    /// <param name="noTray">The run opted out of the tray icon: the icon neither lists it nor stays up for it.</param>
+    public static IDisposable Register(string jobName, string command, bool noTray, Action<string>? log)
+    {
+        string path = Path.Combine(Folder, $"{Environment.ProcessId}.{OwnStartTicks}.job");
+        string info = Path.ChangeExtension(path, ".info");
         try
         {
             Directory.CreateDirectory(Folder);
             LiveOthers(); // prune entries of killed runs that nobody has come across yet
-            string tmp = $"{path}.{Guid.NewGuid():N}.tmp";
-            File.WriteAllText(tmp, jobName);
-            File.Move(tmp, path, overwrite: true);
+            WriteAtomic(info, noTray ? $"{command}\nno-tray" : command); // first: whoever sees the .job can read the .info
+            WriteAtomic(path, jobName);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             log?.Invoke($"could not publish this run in {Folder}: {ex.Message}");
         }
-        return new Registration(path);
+        return new Registration(path, info);
+    }
+
+    /// <summary>Runs whose ghostrun is still alive, oldest first; entries of runs that are gone are deleted.</summary>
+    public static List<RunInfo> Active()
+    {
+        var runs = new List<RunInfo>();
+        foreach (var (file, owner, start) in Entries())
+        {
+            if (StartTicks(owner) is not { } now || (start != 0 && now != start)) { DeleteEntry(file); continue; }
+            string[] lines;
+            try { lines = File.ReadAllLines(Path.ChangeExtension(file, ".info")); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { lines = []; } // ghostrun 0.3.x
+            runs.Add(new RunInfo(owner, start, lines.Length > 0 ? lines[0].Trim() : "", lines.Skip(1).Any(l => l.Trim() == "no-tray")));
+        }
+        runs.Sort((a, b) => a.StartTicks.CompareTo(b.StartTicks));
+        return runs;
+    }
+
+    private static void WriteAtomic(string path, string text)
+    {
+        string tmp = $"{path}.{Guid.NewGuid():N}.tmp";
+        File.WriteAllText(tmp, text);
+        File.Move(tmp, path, overwrite: true);
     }
 
     /// <summary>The watchdog of a run that was killed withdraws that run's entry.</summary>
     public static void Withdraw(int ownerPid)
     {
         foreach (var (file, owner, _) in Entries())
-            if (owner == ownerPid) TryDelete(file);
+            if (owner == ownerPid) DeleteEntry(file);
     }
 
     /// <summary>True if <paramref name="pid"/> is a process of another, still running ghostrun run.</summary>
@@ -66,7 +109,7 @@ internal static class ParallelRuns
         {
             if (owner == Environment.ProcessId) continue;
             if (StartTicks(owner) is { } now && (start == 0 || now == start)) live.Add(file);
-            else TryDelete(file); // that run is gone: its job died with it, or its watchdog ends it
+            else DeleteEntry(file); // that run is gone: its job died with it, or its watchdog ends it
         }
         return live;
     }
@@ -84,7 +127,8 @@ internal static class ParallelRuns
         }
     }
 
-    private static long? StartTicks(int pid)
+    /// <summary>Start time of a live process (UTC ticks), or null if it is gone or cannot be queried.</summary>
+    public static long? StartTicks(int pid)
     {
         try
         {
@@ -102,8 +146,18 @@ internal static class ParallelRuns
         try { File.Delete(path); } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
 
-    private sealed class Registration(string path) : IDisposable
+    private static void DeleteEntry(string jobFile)
     {
-        public void Dispose() => TryDelete(path);
+        TryDelete(jobFile);
+        TryDelete(Path.ChangeExtension(jobFile, ".info"));
+    }
+
+    private sealed class Registration(string path, string info) : IDisposable
+    {
+        public void Dispose()
+        {
+            TryDelete(path); // first: a run without a .job is no longer listed
+            TryDelete(info);
+        }
     }
 }

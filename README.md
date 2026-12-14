@@ -18,6 +18,8 @@ that runs your app to check its work. `ghostrun` gives the command its own priva
 - **Screenshots.** `--screenshot` saves the hidden desktop as a PNG before the processes are killed, with exact
   colours. Every window is drawn in Z-order, dialogs on top.
 - **Silent by default.** Audio from the command is muted, and the original mute state of each app is restored afterwards.
+- **A tray icon while it runs.** A small ghost in the notification area lists the active runs and stops any of them
+  cleanly. It exists only while something runs.
 
 It is a single self-contained `.exe` (no .NET runtime needed) built from plain Win32 calls, with no NuGet dependencies.
 
@@ -76,6 +78,7 @@ ghostrun [options] -- <command> [args...]
 | `-s`, `--screenshot <png>` | Just before the processes are killed, save the hidden desktop as a PNG: every visible window, composited in Z-order. |
 | `-g`, `--keep-gpu` | With `--screenshot`: leave WPF hardware rendering on (see [WPF apps](#wpf-apps-and-gpu-rendering)). |
 | `-a`, `--allow-audio` | Do not mute the command's audio (muted by default). |
+| `--no-tray` | Do not show the [tray icon](#tray-icon) for this run (`GHOSTRUN_NO_TRAY=1` does the same for every run). |
 | `-v`, `--verbose` | Log the Win32 calls, desktop name, PIDs, windows on the hidden desktop, audio and cleanup steps to stderr. |
 | `-d`, `--desktop <name>` | Desktop name (default `GhostRun_<pid>_<guid>`, unique per run); an existing desktop with that name is reused, so parallel runs must not pass the same name. |
 | `-h`, `--help` | Show help. |
@@ -88,7 +91,7 @@ If you leave out `--`, the first argument that is not an option starts the comma
 |---|---|
 | *n* | The command's own exit code |
 | `124` | `--timeout` reached |
-| `130` | Ctrl+C, Ctrl+Break or the console window was closed |
+| `130` | Ctrl+C, Ctrl+Break, the console window was closed, or *Stop* in the [tray icon](#tray-icon) |
 | `125` | ghostrun itself failed (bad arguments, a Win32 error) |
 
 ### Warnings
@@ -111,6 +114,25 @@ ghostrun: warning: likely-handoff exe="C:\...\Code.exe" exit=0 elapsed=6.1s hint
 Shells and runtimes (`powershell`, `pwsh`, `cmd`, `conhost`, `node`, `dotnet`, `python`, `pythonw`, `java`, `wt`) and ghostrun itself
 never trigger it, because copies of them always run; a `.cmd`/`.bat` command runs as `cmd.exe`. The warning says
 nothing about which app is risky: it only reports the other copy. `GHOSTRUN_NO_INSTANCE_WARNING=1` turns both lines off.
+
+### Tray icon
+
+While at least one run is active, a ghost icon sits in the notification area. Its tooltip shows how many runs are
+active (`GhostRun — 2 running`). A left or right click opens a menu with one line per run, `<program> (<elapsed>) — Stop`,
+and *Stop all*. *Stop* ends that run the same way a timeout does: the job is terminated, the audio and WPF state are
+restored, and ghostrun exits with `130` after writing `ghostrun: stop requested from the tray icon; ending the command`
+to stderr. The icon disappears 3 s after the last run ends (so back-to-back runs keep one steady icon), and its helper process exits.
+
+- The icon comes from a small helper, `ghostrun --tray`, started on demand on the visible desktop by the first run, and
+  never part of any run. Runs started while it is up just appear in its menu. It uses no UI framework, only
+  `Shell_NotifyIconW`, a hidden window and a popup menu.
+- A failure of the helper never affects a run. In sessions without a visible desktop (services, session 0) it is not
+  started at all.
+- `--no-tray` or `GHOSTRUN_NO_TRAY=1`: no helper is started for that run, and the run is neither listed in nor keeps up
+  an icon that other runs started.
+- If a run asked to stop is still there 20 s later, the helper terminates that ghostrun. Its watchdog, or the next run,
+  then repairs the audio and WPF state as after any other kill.
+- The helper logs to `%USERPROFILE%\.ghostrun\tray.log`.
 
 ### Examples
 
@@ -205,7 +227,9 @@ never mix with another run's. The shared journals (`audio-journal.json`, `wpf-re
 changed under a named mutex (an abandoned one is taken over; a run never writes without it), written to a temp file,
 flushed and renamed into place, and a journal that does not parse is moved aside instead of blocking later runs.
 Each entry names the ghostrun that owns it (PID plus start time, so a reused PID is never mistaken for it), so a
-run or watchdog only undoes its own changes.
+run or watchdog only undoes its own changes. The same folder (`runs\`) is what the [tray icon](#tray-icon)
+lists: next to each run's `.job` file, a `.info` file names its program, and the run waits on a named event
+(`Local\GhostRun.Stop.<pid>.<start>`) that the icon's *Stop* sets.
 
 **If ghostrun is killed** (`TerminateProcess`, an agent's tool timeout), it cannot restore anything itself. So the
 first time a run records something to undo (a muted app, or the WPF switch below), it starts a small watchdog:
@@ -264,8 +288,10 @@ longer see each other's journal.
 | `GhostRun/Watchdog.cs` | Detached `--watchdog` helper that undoes a killed run's changes |
 | `GhostRun/JournalStore.cs` | Mutex-guarded, atomic reads and writes of the shared journals |
 | `GhostRun/InstanceCheck.cs` | The `already-running` and `likely-handoff` warnings |
-| `GhostRun/ParallelRuns.cs` | Published jobs of active runs, so parallel runs tell each other's processes from the user's |
-| `GhostRun/Native/*.cs` | P/Invoke (`LibraryImport`) and source-generated COM interfaces for desktops, jobs, processes, GDI/DWM and WASAPI |
+| `GhostRun/ParallelRuns.cs` | Published jobs of active runs, so parallel runs tell each other's processes from the user's; the runs the tray icon lists and their stop events |
+| `GhostRun/TrayIcon.cs` | The on-demand `--tray` helper: notification-area icon, menu, stop requests, lifecycle |
+| `GhostRun/TrayIconArt.cs` | The tray glyph, drawn in code at the size Windows asks for |
+| `GhostRun/Native/*.cs` | P/Invoke (`LibraryImport`) and source-generated COM interfaces for desktops, jobs, processes, GDI/DWM, WASAPI and the notification area |
 
 ## What GhostRun does not do
 
@@ -366,6 +392,7 @@ is the Release build. The exit code is the number of failed checks.
 | `audio-test.ps1` | Runs a small silent test app it compiles (`tests\fixtures\SilencePlayer.cs`), one uniquely named copy per section, removed afterwards with Windows' audio entries for it. The wrapped app is muted by the session notification, other apps are untouched, the mute is restored, `--allow-audio` works, a hard kill is repaired by the watchdog (a copy started once it has exited is unmuted) and by the next run when there is no watchdog, a tree-kill with and without a surviving watchdog (see "Where Windows keeps an app's mute"), and copies of the same exe outside ghostrun (already open, started meanwhile, or muted by the user) keep their own mute state (`-SkipConcurrent` skips this ~1 min part). `-MessageBoxProbe` checks where MessageBox sounds go (it plays one sound) |
 | `parallel-test.ps1` | Three `-s` WPF runs at once, each a window of its own colour: three distinct desktops, every PNG holds only its own window, `DisableHWAcceleration` stays set until the last run exits and is then restored. Three audio-muted runs of the same exe at once, one hard-killed: none unmutes another's app, the journal stays valid under concurrent reads with every live run's entry, and afterwards no entry, watchdog, temp file or published run is left and the app is unmuted |
 | `instance-test.ps1` | The instance warnings, with a small test app (`tests\fixtures\InstanceProbe.cs`): a copy started outside ghostrun gives `already-running` with its PID, and `likely-handoff` for a quick exit `0` without a window (not after a window, a non-zero exit, more than 10 s, or a timeout); `GHOSTRUN_NO_INSTANCE_WARNING=1` silences both; `powershell.exe` and `cmd.exe` never warn; two parallel runs of the same exe do not warn about each other |
+| `tray-test.ps1` | The tray helper and stop events, with its own `GHOSTRUN_HOME` and, by default, on a hidden desktop of its own (no icon on your taskbar; `-Visible` uses the real one and checks the icon was added): three parallel runs start exactly one helper, which lists all three and exits after the last; back-to-back runs share it; a run's stop event ends the app with exit code `130` and a full cleanup (no process, journal entry, registry entry or watchdog left, WPF switch restored, the app starts unmuted afterwards); `--no-tray` and `GHOSTRUN_NO_TRAY=1` start no helper; a helper that cannot start neither fails nor delays the run |
 | `cross-env\cross-env-test.ps1` | Run from inside an MSIX-packaged app's shell. A ghostrun inside and one outside the package share the audio journal and repair each other's leftovers (runs with `GHOSTRUN_NO_WATCHDOG=1`) |
 
 ```powershell

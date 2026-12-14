@@ -9,6 +9,7 @@ param(
     [switch]$KeepImages
 )
 $ErrorActionPreference = 'Continue'
+$env:GHOSTRUN_NO_TRAY = '1'   # no notification-area icon for these runs (tray-test.ps1 covers it)
 Add-Type -AssemblyName System.Drawing
 Add-Type -Path "$PSScriptRoot\AudioSessions.cs"
 $Exe = (Resolve-Path $Exe).Path
