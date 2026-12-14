@@ -19,7 +19,8 @@ $r.Add("journalBeforeRepair=$(if (Test-Path $journal) { (Get-Content $journal -R
 $r.Add("journalAfterRepair=$((Test-Path $journal) -and ((Get-Content $journal -Raw) -match 'powershell\.exe'))")
 
 $p = Start-Process $Exe -ArgumentList @('-t', '20', '--', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$fixture`"", '-Seconds', '20') -WindowStyle Hidden -PassThru
-Start-Sleep -Milliseconds 2500
+# Kill only once ghostrun has muted and journaled the app (its session takes 2-4 s to appear), never after a fixed sleep.
+for ($i = 0; $i -lt 150 -and -not ((Test-Path $journal) -and (Get-Content $journal -Raw -ErrorAction SilentlyContinue) -match 'powershell\.exe'); $i++) { Start-Sleep -Milliseconds 100 }
 Stop-Process -Id $p.Id -Force
 Start-Sleep -Milliseconds 500
 $r.Add("journalAfterOutsideKill=$(if (Test-Path $journal) { (Get-Content $journal -Raw) -replace '\s+', ' ' } else { '<none>' })")

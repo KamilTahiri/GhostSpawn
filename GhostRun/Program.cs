@@ -31,6 +31,9 @@ const string Usage = """
     stdin/stdout/stderr stay attached to this terminal. GUI windows of the command and all of
     its children are created on the hidden desktop and are killed when ghostrun exits.
     Exit code: the command's exit code, 124 on timeout, 130 on Ctrl+C, 125 on ghostrun errors.
+    If the same exe already runs outside ghostrun, stderr gets "ghostrun: warning: already-running"
+    (and "likely-handoff" if the command then exits 0 within 10 s without a window), since that
+    copy may take the launch over. GHOSTRUN_NO_INSTANCE_WARNING=1 turns this off.
 
     Examples:
       ghostrun -- notepad.exe

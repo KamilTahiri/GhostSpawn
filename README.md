@@ -91,6 +91,27 @@ If you leave out `--`, the first argument that is not an option starts the comma
 | `130` | Ctrl+C, Ctrl+Break or the console window was closed |
 | `125` | ghostrun itself failed (bad arguments, a Win32 error) |
 
+### Warnings
+
+When the app is already running outside ghostrun in your login session (same exe path, not in this
+run's job, not in another ghostrun run), ghostrun writes one line to stderr before the command starts, then carries on:
+
+```
+ghostrun: warning: already-running exe="C:\...\Code.exe" pids=1234,5678 hint="..."
+```
+
+If that happened, the main process then exits with `0` within 10 s, and no window of the command ever appeared on
+the hidden desktop, the command most likely handed its work to that other copy (see
+[Known limitations](#known-limitations)). ghostrun adds a second line at the end of the run:
+
+```
+ghostrun: warning: likely-handoff exe="C:\...\Code.exe" exit=0 elapsed=6.1s hint="..."
+```
+
+Shells and runtimes (`powershell`, `pwsh`, `cmd`, `conhost`, `node`, `dotnet`, `python`, `pythonw`, `java`, `wt`) and ghostrun itself
+never trigger it, because copies of them always run; a `.cmd`/`.bat` command runs as `cmd.exe`. The warning says
+nothing about which app is risky: it only reports the other copy. `GHOSTRUN_NO_INSTANCE_WARNING=1` turns both lines off.
+
 ### Examples
 
 ```powershell
@@ -110,8 +131,9 @@ ghostrun -t 5 -w -s notepad.png -- notepad.exe
 ghostrun -v -t 5 -- notepad.exe
 ```
 
-**Browsers** need a fresh, temporary profile. Otherwise Chrome or Edge hands the request to the browser you already
-have open, and the page opens on your visible desktop:
+**Browsers** need a fresh, temporary profile. Your open browser holds a lock on its profile, and Chromium looks for
+the running instance only on its own desktop, so it does not find yours. It exits without showing anything (Edge 159,
+measured: exit code `21`, "Failed to create a ProcessSingleton"):
 
 ```powershell
 ghostrun -t 15 -w -s page.png -- msedge --user-data-dir=$env:TEMP\gr-edge --no-first-run --no-default-browser-check https://example.com
@@ -241,15 +263,50 @@ longer see each other's journal.
 | `GhostRun/AudioMuter.cs` | Core Audio session muting, restore and journal |
 | `GhostRun/Watchdog.cs` | Detached `--watchdog` helper that undoes a killed run's changes |
 | `GhostRun/JournalStore.cs` | Mutex-guarded, atomic reads and writes of the shared journals |
+| `GhostRun/InstanceCheck.cs` | The `already-running` and `likely-handoff` warnings |
 | `GhostRun/ParallelRuns.cs` | Published jobs of active runs, so parallel runs tell each other's processes from the user's |
 | `GhostRun/Native/*.cs` | P/Invoke (`LibraryImport`) and source-generated COM interfaces for desktops, jobs, processes, GDI/DWM and WASAPI |
 
+## What GhostRun does not do
+
+- **No "peek" and no "attach".** ghostrun cannot show you its desktop for a moment or take over a window that is
+  already open. `SwitchDesktop` swaps the whole screen, not one window, and your own desktop disappears while it is
+  switched. Windows cannot move a window to another desktop: a window belongs to the desktop of the thread that
+  created it, and a thread that has windows cannot change desktops. An "attach" mode would have to hide windows on
+  your own desktop instead, which is brittle: apps show their windows again, dialogs and popups flash up, and a new
+  window takes focus before anything can hide it.
+- **Not a sandbox, and not for co-editing.** ghostrun isolates the desktop (windows, focus, input) and the
+  command's audio. It does not isolate files, the registry, accounts, the network or local ports, named pipes and
+  mutexes, or the clipboard (shared by all desktops of a session). An app started next to your own copy of it can:
+  - overwrite the same document, last write wins (a `.blend`, `.rbxl` or Office file open in both);
+  - fight over a fixed local port or MCP bridge, or reuse yours;
+  - act in your signed-in account;
+  - hand off to your window (see [Known limitations](#known-limitations)).
+
+  Opening a document only to look at it is safe as long as nothing saves it (autosave and recovery files count).
+  Apps with an isolated profile switch (`--user-data-dir`, `-profile`, `--home`) are safe next to your copy, and so
+  are apps that run as independent instances (test runners, your own builds).
+- **The agent cannot hear the app.** Muting is done in the app's Windows audio session, and Windows applies that
+  mute before any capture: measured on Windows 11 build 26200, a process-loopback capture
+  (`ActivateAudioInterfaceAsync`, `VAD\Process_Loopback`) of a muted app, or of one at session volume 0, records
+  digital silence. Windows has no silent output device of its own, so without a virtual audio driver there is no
+  way to keep the sound off your speakers and still record it. An agent therefore cannot check a wrapped app's
+  sound effects, music or audio bugs. `-a` makes the app audible, to you as well.
+
 ## Known limitations
 
-- **Single-instance apps can escape.** If an app is already running on your visible desktop, the new process may
-  hand its arguments to that instance and exit. The window then opens on your normal desktop. This happens with
-  Chrome or Edge on an open profile, VS Code, and Windows 11 Notepad. For browsers, use a separate
-  `--user-data-dir`. For other apps, close the visible instance first.
+- **Single-instance apps can escape.** If the app is already running on your visible desktop, what happens depends
+  on how it finds its running instance (measured December 2026):
+  - *Named pipe, socket, mutex or COM* (VS Code and other apps with their own IPC): these are shared by the whole
+    session, so the new process hands its arguments to your instance and exits with `0`. The file opens in **your**
+    window on your normal desktop, and ghostrun reports success with nothing on its desktop.
+  - *Window lookup* (`FindWindow`, which only sees the caller's desktop): Chromium browsers find no instance, then
+    fail on the locked profile and exit (Edge: code `21`). Windows 11 Notepad opens a second, hidden window.
+
+  Use the app's own profile switch (`--user-data-dir`, `-profile`, an app's `--home`) or close your copy first.
+  ghostrun prints an `already-running` [warning](#warnings) when another copy runs, and `likely-handoff` when the
+  command then exits with `0` without showing a window.
+  See [What GhostRun does not do](#what-ghostrun-does-not-do).
 - **Launcher stubs** exit right after starting the real app (Windows 11 `notepad.exe`, `cmd /c start ...`). Without
   `--wait-all`, ghostrun treats that as the end of the command and kills the app.
 - **MessageBox and system sounds are not muted.** Windows plays `MessageBox`, `MessageBeep` and event sounds through
@@ -308,6 +365,7 @@ is the Release build. The exit code is the number of failed checks.
 | `screenshot-tests.ps1` | Exact colours from Edge; a MessageBox above its parent with no DPI bands; a screen-wide WPF window whose 5 columns and edge markers must all be present; restore and crash repair of the WPF switch (by the watchdog, and by the next run without one) |
 | `audio-test.ps1` | Runs a small silent test app it compiles (`tests\fixtures\SilencePlayer.cs`), one uniquely named copy per section, removed afterwards with Windows' audio entries for it. The wrapped app is muted by the session notification, other apps are untouched, the mute is restored, `--allow-audio` works, a hard kill is repaired by the watchdog (a copy started once it has exited is unmuted) and by the next run when there is no watchdog, a tree-kill with and without a surviving watchdog (see "Where Windows keeps an app's mute"), and copies of the same exe outside ghostrun (already open, started meanwhile, or muted by the user) keep their own mute state (`-SkipConcurrent` skips this ~1 min part). `-MessageBoxProbe` checks where MessageBox sounds go (it plays one sound) |
 | `parallel-test.ps1` | Three `-s` WPF runs at once, each a window of its own colour: three distinct desktops, every PNG holds only its own window, `DisableHWAcceleration` stays set until the last run exits and is then restored. Three audio-muted runs of the same exe at once, one hard-killed: none unmutes another's app, the journal stays valid under concurrent reads with every live run's entry, and afterwards no entry, watchdog, temp file or published run is left and the app is unmuted |
+| `instance-test.ps1` | The instance warnings, with a small test app (`tests\fixtures\InstanceProbe.cs`): a copy started outside ghostrun gives `already-running` with its PID, and `likely-handoff` for a quick exit `0` without a window (not after a window, a non-zero exit, more than 10 s, or a timeout); `GHOSTRUN_NO_INSTANCE_WARNING=1` silences both; `powershell.exe` and `cmd.exe` never warn; two parallel runs of the same exe do not warn about each other |
 | `cross-env\cross-env-test.ps1` | Run from inside an MSIX-packaged app's shell. A ghostrun inside and one outside the package share the audio journal and repair each other's leftovers (runs with `GHOSTRUN_NO_WATCHDOG=1`) |
 
 ```powershell

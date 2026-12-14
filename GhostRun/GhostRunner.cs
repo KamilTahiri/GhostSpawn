@@ -39,6 +39,10 @@ internal sealed unsafe class GhostRunner
     private AudioMuter? _audio;
     private bool _wpfSoftware;
     private IDisposable? _registration;
+    private InstanceCheck? _instance;
+    private long _resumedAt;
+    private int? _mainExitCode;          // set once the main process has exited
+    private TimeSpan? _mainExitedAfter;  // how long after ResumeThread
     private bool _cleanedUp;
     private readonly string _jobName = $@"Local\GhostRun.Job.{Environment.ProcessId}.{Guid.NewGuid():N}";
     private readonly object _watchdogLock = new();
@@ -90,6 +94,8 @@ internal sealed unsafe class GhostRunner
                 throw;
             }
             Log($"AssignProcessToJobObject(pid {_process.ProcessId}) ok");
+            // In the job and still suspended: its own PID can't be mistaken for a copy outside, nothing has run yet.
+            _instance = InstanceCheck.Start(_process.ProcessHandle, _process.ProcessId, _desktop, _job, _options.Verbose ? Log : null);
             if (!_options.AllowAudio)
             {
                 // Started before the process runs, so its first audio session is caught within one poll.
@@ -98,6 +104,7 @@ internal sealed unsafe class GhostRunner
                 Log("audio: muting sessions of processes in the job (--allow-audio to disable)");
             }
             _process.Resume();
+            _resumedAt = Stopwatch.GetTimestamp();
             Log("ResumeThread ok");
 
             int exitCode = Wait();
@@ -210,6 +217,8 @@ internal sealed unsafe class GhostRunner
         }
 
         int exitCode = unchecked((int)_process.ExitCode);
+        _mainExitCode = exitCode;
+        _mainExitedAfter = Stopwatch.GetElapsedTime(_resumedAt);
         Log($"main process {_process.ProcessId} exited with {exitCode}");
 
         if (_options.WaitAll)
@@ -248,6 +257,7 @@ internal sealed unsafe class GhostRunner
                 {
                     uint active = SafeActive(_job);
                     if (_options.Verbose && _desktop is not null && active > 0) LogWindows(_desktop);
+                    FinishInstanceCheck(); // before the kill: a window still open now counts as shown here
                     if (_options.ScreenshotPath is { } shot && _desktop is not null) TakeScreenshot(_desktop, shot, active);
                     if (active > 0)
                     {
@@ -267,6 +277,7 @@ internal sealed unsafe class GhostRunner
                     _job.Dispose();
                     Log("job handle closed");
                 }
+                FinishInstanceCheck(); // also when the run failed before the job could be checked above
                 _process?.Dispose();
                 _registration?.Dispose();
                 ReleaseWpf(); // after the kill, and also when the run failed before the job existed
@@ -284,6 +295,7 @@ internal sealed unsafe class GhostRunner
                 try { _job?.Terminate(1); } catch { }
                 try { _audio?.RestoreAndStop(); } catch { }
                 try { ReleaseWpf(); } catch { }
+                try { _instance?.Dispose(); } catch { }
                 _registration?.Dispose();
                 _job?.Dispose();
                 _desktop?.Dispose();
@@ -293,6 +305,14 @@ internal sealed unsafe class GhostRunner
                 _cleanupDone.Set();
             }
         }
+    }
+
+    /// <summary>The likely-handoff warning, if the run started with an already-running warning. Runs once.</summary>
+    private void FinishInstanceCheck()
+    {
+        if (_instance is null) return;
+        try { _instance.Finish(_mainExitCode, _mainExitedAfter); }
+        finally { _instance.Dispose(); _instance = null; }
     }
 
     /// <summary>Capture before the job is killed. A failed capture is reported but never changes the exit code.</summary>

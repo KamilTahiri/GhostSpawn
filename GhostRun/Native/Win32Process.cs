@@ -86,6 +86,22 @@ internal static unsafe partial class Win32Process
     [LibraryImport("kernel32.dll", SetLastError = true)]
     public static partial nint OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
 
+    [LibraryImport("kernel32.dll", EntryPoint = "QueryFullProcessImageNameW", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool QueryFullProcessImageName(nint hProcess, uint dwFlags, char* lpExeName, ref uint lpdwSize);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool IsProcessInJob(nint processHandle, nint jobHandle, [MarshalAs(UnmanagedType.Bool)] out bool result);
+
+    /// <summary>Full Win32 path of a process's image, or null if it cannot be read.</summary>
+    public static string? ImagePath(nint hProcess)
+    {
+        char* buffer = stackalloc char[1024];
+        uint size = 1024;
+        return QueryFullProcessImageName(hProcess, 0, buffer, ref size) ? new string(buffer, 0, (int)size) : null;
+    }
+
     [LibraryImport("kernel32.dll", SetLastError = true)]
     public static partial uint ResumeThread(nint hThread);
 

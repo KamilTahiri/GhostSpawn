@@ -122,9 +122,10 @@ function Watchdogs { @(Get-CimInstance Win32_Process -Filter "Name='ghostrun.exe
 function JournalPids { if (Test-Path $journal) { @((Get-Content $journal -Raw | ConvertFrom-Json).entries | ForEach-Object { $_.pid }) } else { @() } }
 
 $audio = @(
-    @{ Name = 'R1'; Timeout = 16 },
-    @{ Name = 'R2'; Timeout = 40 },   # hard-killed below
-    @{ Name = 'R3'; Timeout = 12 }
+    # Headroom: the checks below take ~15 s, and powershell.exe alone needs 2-4 s to open its audio session under load.
+    @{ Name = 'R1'; Timeout = 34 },
+    @{ Name = 'R2'; Timeout = 60 },   # hard-killed below
+    @{ Name = 'R3'; Timeout = 30 }
 )
 foreach ($r in $audio) {
     $r.Err = Join-Path $work "audio-$($r.Name).txt"
@@ -170,7 +171,8 @@ $pids = JournalPids
 Check ($pids -contains $audio[0].Proc.Id -and $pids -contains $audio[2].Proc.Id) "kill: the running runs' journal entries survived ($($pids -join ','))"
 
 $audio[0].Proc.WaitForExit(); $audio[2].Proc.WaitForExit()
-Start-Sleep -Milliseconds 2500   # watchdogs of clean exits leave at once; the killed run's settles ~1 s
+# Watchdogs of clean exits leave at once; the killed run's waits for Windows' commit of the unmute (capped at 8 s).
+for ($i = 0; $i -lt 120 -and (Watchdogs).Count -gt 0; $i++) { Start-Sleep -Milliseconds 100 }
 Check ($audio[0].Proc.ExitCode -eq 124 -and $audio[2].Proc.ExitCode -eq 124) "audio: surviving runs exited normally on timeout ($($audio[0].Proc.ExitCode), $($audio[2].Proc.ExitCode))"
 $left = @(JournalPids | Where-Object { ($audio | ForEach-Object { $_.Proc.Id }) -contains $_ })
 Check ($left.Count -eq 0) "audio: no entry of these runs left in the journal ($($left -join ','))"
@@ -180,8 +182,9 @@ Check ($stray.Count -eq 0) "journal: no temp or corrupt files left in $home_ ($(
 $ours = @($runs + $audio | ForEach-Object { "$($_.Proc.Id)." })
 $published = @(Get-ChildItem (Join-Path $home_ 'runs') -File -ErrorAction SilentlyContinue | Where-Object { $n = $_.Name; @($ours | Where-Object { $n.StartsWith($_) }).Count -gt 0 })
 Check ($published.Count -eq 0) "runs: no published run of this test left ($($published.Name -join ', '))"
-$p = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$silence`"", '-Seconds', '3' -WindowStyle Hidden -PassThru
-Start-Sleep -Milliseconds 1800; $m = MuteOf $p.Id; $p.WaitForExit()
+$p = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$silence`"", '-Seconds', '8' -WindowStyle Hidden -PassThru
+$m = @(); for ($i = 0; $i -lt 150 -and $m.Count -eq 0 -and -not $p.HasExited; $i++) { $m = @(MuteOf $p.Id); if ($m.Count -eq 0) { Start-Sleep -Milliseconds 100 } }
+$p.WaitForExit()
 Check ($m.Count -gt 0 -and -not ($m -contains $true)) "audio: a normal powershell.exe afterwards is NOT muted ($($m -join ','))"
 
 if ($KeepImages) { "files kept in $work" } else { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }

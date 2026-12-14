@@ -17,10 +17,22 @@ $work = Join-Path $root ".probe-$id"   # inside the project folder: never virtua
 New-Item -ItemType Directory -Force $work | Out-Null
 $failed = 0
 function Check($ok, $text) { if ($ok) { "PASS $text" } else { "FAIL $text"; $script:failed++ } }
+# powershell.exe takes 2-4 s (more under load) to open its audio session: wait for it, never a fixed sleep.
 function Normal-Run-Muted {
-    $p = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$fixture`"", '-Seconds', '3' -WindowStyle Hidden -PassThru
-    Start-Sleep -Milliseconds 1800
-    $m = @([GhostRunTests.AudioSessions]::List() | Where-Object { $_.Pid -eq $p.Id } | ForEach-Object { $_.Muted }); $p.WaitForExit(); return $m
+    $p = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$fixture`"", '-Seconds', '8' -WindowStyle Hidden -PassThru
+    $m = @()
+    for ($i = 0; $i -lt 150 -and $m.Count -eq 0 -and -not $p.HasExited; $i++) {
+        $m = @([GhostRunTests.AudioSessions]::List() | Where-Object { $_.Pid -eq $p.Id } | ForEach-Object { $_.Muted })
+        if ($m.Count -eq 0) { Start-Sleep -Milliseconds 100 }
+    }
+    $p.WaitForExit(); return $m
+}
+# Waits until ghostrun has muted the app and journaled it, so a kill leaves the leftover this test is about.
+function Wait-Journaled {
+    for ($i = 0; $i -lt 150; $i++) {
+        if ((Test-Path $journal) -and (Get-Content $journal -Raw -ErrorAction SilentlyContinue) -match 'powershell\.exe') { return }
+        Start-Sleep -Milliseconds 100
+    }
 }
 
 # Markers created inside: the profile one must be visible outside, the LOCALAPPDATA one must not (if sandboxed).
@@ -33,7 +45,7 @@ $sandboxed = @(Get-ChildItem "$env:LOCALAPPDATA\Packages\*\LocalCache\Local\Ghos
 
 # 1. inside: force-kill a ghostrun while it has powershell.exe muted
 $g = Start-Process $Exe -ArgumentList @('-t', '20', '--', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$fixture`"", '-Seconds', '20') -WindowStyle Hidden -PassThru
-Start-Sleep -Milliseconds 2500
+Wait-Journaled
 Stop-Process -Id $g.Id -Force; Start-Sleep -Milliseconds 500
 Check ((Test-Path $journal) -and (Get-Content $journal -Raw) -match 'powershell\.exe') "inside kill: journal entry written to $journal"
 
