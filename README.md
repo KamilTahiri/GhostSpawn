@@ -18,8 +18,8 @@ that runs your app to check its work. `ghostrun` gives the command its own priva
 - **Screenshots.** `--screenshot` saves the hidden desktop as a PNG before the processes are killed, with exact
   colours. Every window is drawn in Z-order, dialogs on top.
 - **Silent by default.** Audio from the command is muted, and the original mute state of each app is restored afterwards.
-- **A tray icon while it runs.** A small ghost in the notification area lists the active runs and stops any of them
-  cleanly. It exists only while something runs.
+- **A tray icon while it runs.** A small ghost in the notification area lists the active runs with a live timer, and
+  mutes, unmutes or stops any of them cleanly. It exists only while something runs.
 
 It is a single self-contained `.exe` (no .NET runtime needed) built from plain Win32 calls, with no NuGet dependencies.
 
@@ -77,7 +77,7 @@ ghostrun [options] -- <command> [args...]
 | `-w`, `--wait-all` | Wait until every process in the tree has exited, not just the main one. Needed for launcher stubs (Windows 11 `notepad.exe`) and `cmd /c start app.exe`. |
 | `-s`, `--screenshot <png>` | Just before the processes are killed, save the hidden desktop as a PNG: every visible window, composited in Z-order. |
 | `-g`, `--keep-gpu` | With `--screenshot`: leave WPF hardware rendering on (see [WPF apps](#wpf-apps-and-gpu-rendering)). |
-| `-a`, `--allow-audio` | Do not mute the command's audio (muted by default). |
+| `-a`, `--allow-audio` | Do not mute the command's audio (muted by default); the tray icon can still mute it live. |
 | `--no-tray` | Do not show the [tray icon](#tray-icon) for this run (`GHOSTRUN_NO_TRAY=1` does the same for every run). |
 | `-v`, `--verbose` | Log the Win32 calls, desktop name, PIDs, windows on the hidden desktop, audio and cleanup steps to stderr. |
 | `-d`, `--desktop <name>` | Desktop name (default `GhostRun_<pid>_<guid>`, unique per run); an existing desktop with that name is reused, so parallel runs must not pass the same name. |
@@ -120,29 +120,37 @@ nothing about which app is risky: it only reports the other copy. `GHOSTRUN_NO_I
 While at least one run is active, a ghost icon sits in the notification area: white on a dark taskbar, near-black on a
 light one, drawn at the exact small-icon size for the taskbar's DPI and redrawn when the theme or DPI changes. Its
 tooltip shows how many runs are active (`GhostRun — 2 running`). A left or right click (or Enter on the focused icon)
-opens this menu:
+opens a small flyout beside the icon:
 
 ```
-GhostRun — 2 running              (grayed)
-──────────────
-notepad.exe (1m 05s)            ▸   ghostrun PID 4812 · Running 1m 05s   (grayed)
-                                    ──────────────
-                                    Stop notepad.exe
-msedge.exe (12s)                ▸   …
-──────────────
-Stop all                        ▸   Stop all 2 runs
+GhostRun — 2 running
+[icon] notepad.exe                         [🔇]  [ Stop ]
+       Running 1m 05s · Muted
+[icon] msedge.exe                          [🔊]  [ Stop ]
+       Running 12s · Sound on
+[ Stop all ]
 ```
 
-Nothing on the top level stops anything, so a stray click near the icon can at most open a submenu. *Stop all* is
-only there with two or more runs. The menu opens beside the icon, never over it. A click on the icon while the menu is
-open closes it, and neither that click nor a double-click opens it again. There are no confirmation dialogs.
+- Each run shows its program's own icon (a console glyph for console programs), its name and a live elapsed timer.
+  Clicking the name or icon does nothing.
+- The speaker button mutes or unmutes that run's audio live. A run starts muted, or unmuted with `--allow-audio`, and
+  either way it can be switched at any time. The run itself makes the change through its own muter, so the original
+  mute state of each app is still restored when it ends.
+- *Stop*, on the right, stops that run at once. *Stop all*, at the bottom and well away from the run rows, is only
+  there with two or more runs. There are no confirmation dialogs.
+- The flyout opens beside the icon, never under the cursor, with rounded corners and a border matching the light or
+  dark theme. A click outside it, Esc, or a click on the icon closes it, and neither that click nor a double-click
+  opens it again.
+
 *Stop* ends that run the same way a timeout does: the job is terminated, the audio and WPF state are
 restored, and ghostrun exits with `130` after writing `ghostrun: stop requested from the tray icon; ending the command`
 to stderr. The icon disappears 3 s after the last run ends (so back-to-back runs keep one steady icon), and its helper process exits.
+Windows 11 puts a newly registered tray icon in the `^` (*Show hidden icons*) overflow until you pin it to the taskbar.
 
 - The icon comes from a small helper, `ghostrun --tray`, started on demand on the visible desktop by the first run, and
-  never part of any run. Runs started while it is up just appear in its menu. It uses no UI framework, only
-  `Shell_NotifyIconW`, a hidden window and a popup menu.
+  never part of any run. Runs started while it is up just appear in its flyout. It uses no UI framework, only
+  `Shell_NotifyIconW`, a hidden window and a plain Win32 popup window drawn with GDI.
+- Mute, unmute and stop reach the run through named events it owns; the helper never touches audio itself.
 - A failure of the helper never affects a run. In sessions without a visible desktop (services, session 0) it is not
   started at all.
 - `--no-tray` or `GHOSTRUN_NO_TRAY=1`: no helper is started for that run, and the run is neither listed in nor keeps up
@@ -305,8 +313,9 @@ longer see each other's journal.
 | `GhostRun/Watchdog.cs` | Detached `--watchdog` helper that undoes a killed run's changes |
 | `GhostRun/JournalStore.cs` | Mutex-guarded, atomic reads and writes of the shared journals |
 | `GhostRun/InstanceCheck.cs` | The `already-running` and `likely-handoff` warnings |
-| `GhostRun/ParallelRuns.cs` | Published jobs of active runs, so parallel runs tell each other's processes from the user's; the runs the tray icon lists and their stop events |
-| `GhostRun/TrayIcon.cs` | The on-demand `--tray` helper: notification-area icon, menu, stop requests, lifecycle |
+| `GhostRun/ParallelRuns.cs` | Published jobs of active runs, so parallel runs tell each other's processes from the user's; the runs the tray icon lists and their stop, mute and unmute events |
+| `GhostRun/TrayIcon.cs` | The on-demand `--tray` helper: notification-area icon, stop and audio requests, lifecycle |
+| `GhostRun/TrayFlyout.cs` | The tray flyout: a Win32 popup with per-run icon, live timer, Mute/Unmute and Stop, and Stop all |
 | `GhostRun/TrayIconArt.cs` | The tray glyph, drawn in code on the pixel grid at the small-icon size for the taskbar DPI, light or dark to match the taskbar |
 | `GhostRun/Native/*.cs` | P/Invoke (`LibraryImport`) and source-generated COM interfaces for desktops, jobs, processes, GDI/DWM, WASAPI and the notification area |
 
@@ -406,10 +415,10 @@ is the Release build. The exit code is the number of failed checks.
 | `verify.ps1` | Notepad runs on the hidden desktop: no visible window, focus never taken, exit code 124, no process left |
 | `signals-test.ps1` | Ctrl+Break exits with 130 and leaves nothing behind; a hard kill of ghostrun still kills the tree |
 | `screenshot-tests.ps1` | Exact colours from Edge; a MessageBox above its parent with no DPI bands; a screen-wide WPF window whose 5 columns and edge markers must all be present; restore and crash repair of the WPF switch (by the watchdog, and by the next run without one) |
-| `audio-test.ps1` | Runs a small silent test app it compiles (`tests\fixtures\SilencePlayer.cs`), one uniquely named copy per section, removed afterwards with Windows' audio entries for it. The wrapped app is muted by the session notification, other apps are untouched, the mute is restored, `--allow-audio` works, a hard kill is repaired by the watchdog (a copy started once it has exited is unmuted) and by the next run when there is no watchdog, a tree-kill with and without a surviving watchdog (see "Where Windows keeps an app's mute"), and copies of the same exe outside ghostrun (already open, started meanwhile, or muted by the user) keep their own mute state (`-SkipConcurrent` skips this ~1 min part). `-MessageBoxProbe` checks where MessageBox sounds go (it plays one sound) |
+| `audio-test.ps1` | Runs a small silent test app it compiles (`tests\fixtures\SilencePlayer.cs`), one uniquely named copy per section, removed afterwards with Windows' audio entries for it. The wrapped app is muted by the session notification, other apps are untouched, the mute is restored, `--allow-audio` works, the live mute/unmute events (also on an `--allow-audio` run), a session created seconds after start and audio from a child process are caught, a hard kill is repaired by the watchdog (a copy started once it has exited is unmuted) and by the next run when there is no watchdog, a tree-kill with and without a surviving watchdog (see "Where Windows keeps an app's mute"), and copies of the same exe outside ghostrun (already open, started meanwhile, or muted by the user) keep their own mute state (`-SkipConcurrent` skips this ~1 min part). `-MessageBoxProbe` checks where MessageBox sounds go (it plays one sound) |
 | `parallel-test.ps1` | Three `-s` WPF runs at once, each a window of its own colour: three distinct desktops, every PNG holds only its own window, `DisableHWAcceleration` stays set until the last run exits and is then restored. Three audio-muted runs of the same exe at once, one hard-killed: none unmutes another's app, the journal stays valid under concurrent reads with every live run's entry, and afterwards no entry, watchdog, temp file or published run is left and the app is unmuted |
 | `instance-test.ps1` | The instance warnings, with a small test app (`tests\fixtures\InstanceProbe.cs`): a copy started outside ghostrun gives `already-running` with its PID, and `likely-handoff` for a quick exit `0` without a window (not after a window, a non-zero exit, more than 10 s, or a timeout); `GHOSTRUN_NO_INSTANCE_WARNING=1` silences both; `powershell.exe` and `cmd.exe` never warn; two parallel runs of the same exe do not warn about each other |
-| `tray-test.ps1` | The tray helper and stop events, with its own `GHOSTRUN_HOME` and, by default, on a hidden desktop of its own (no icon on your taskbar; `-Visible` uses the real one and checks the icon was added): three parallel runs start exactly one helper, which lists all three and exits after the last; back-to-back runs share it; a run's stop event ends the app with exit code `130` and a full cleanup (no process, journal entry, registry entry or watchdog left, WPF switch restored, the app starts unmuted afterwards); `--no-tray` and `GHOSTRUN_NO_TRAY=1` start no helper; a helper that cannot start neither fails nor delays the run; the menu, driven through its real popup by `tests\fixtures\TrayMenuProbe.cs` on the hidden desktop: grayed header, one submenu per run, no command on the top level, *Stop all* only as a submenu with 2+ runs, a click on the icon while it is open closes it and neither that click's button-up nor a double-click reopens it, Esc dismisses it, and *Stop &lt;exe&gt;* in a run's submenu stops exactly that run |
+| `tray-test.ps1` | The tray helper and stop events, with its own `GHOSTRUN_HOME` and, by default, on a hidden desktop of its own (no icon on your taskbar; `-Visible` uses the real one and checks the icon was added): three parallel runs start exactly one helper, which lists all three and exits after the last; back-to-back runs share it; a run's stop event ends the app with exit code `130` and a full cleanup (no process, journal entry, registry entry or watchdog left, WPF switch restored, the app starts unmuted afterwards); `--no-tray` and `GHOSTRUN_NO_TRAY=1` start no helper; a helper that cannot start neither fails nor delays the run; the flyout, driven through its real window by `tests\fixtures\TrayMenuProbe.cs` on the hidden desktop: one row per run with a live timer, an inert name/icon click, *Stop* stopping exactly that run, *Stop all* only with 2+ runs and stopping them all, Mute/Unmute switching the app's real audio session off and on with no journal entry left, and dismissal by Esc, a click outside, or a click on the icon (whose button-up or double-click does not reopen it) |
 | `cross-env\cross-env-test.ps1` | Run from inside an MSIX-packaged app's shell. A ghostrun inside and one outside the package share the audio journal and repair each other's leftovers (runs with `GHOSTRUN_NO_WATCHDOG=1`) |
 
 ```powershell

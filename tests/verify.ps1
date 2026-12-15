@@ -43,8 +43,14 @@ $onDefault = [W]::PidsWithWindows() | Where-Object { $new.Id -contains $_ }
 $fgDuring = [W]::GetForegroundWindow()
 
 $p.WaitForExit()
-Start-Sleep -Milliseconds 300
-$left = @(Get-Process $ProcessName -ErrorAction SilentlyContinue | Where-Object { $before -notcontains $_.Id })
+# Only the processes that ran under ghostrun count (a Notepad the user opens meanwhile does not). A terminated
+# process can stay listed briefly while Windows tears it down, so poll for up to 3 s instead of one fixed wait.
+$ranIds = @($new.Id)
+$deadline = [DateTime]::UtcNow.AddSeconds(3)
+do {
+    Start-Sleep -Milliseconds 200
+    $left = @(if ($ranIds.Count) { Get-Process -Id $ranIds -ErrorAction SilentlyContinue })
+} while ($left.Count -gt 0 -and [DateTime]::UtcNow -lt $deadline)
 
 Get-Content $err | ForEach-Object { "  $_" }
 Remove-Item $err -ErrorAction SilentlyContinue
@@ -55,7 +61,7 @@ $checks = [ordered]@{
     # Only focus moving TO the wrapped app counts; the user switching between their own windows does not.
     "focus not taken by the app (foreground: $([W]::Describe($fgBefore)) -> $([W]::Describe($fgDuring)))" = $new.Id -notcontains [W]::FgPid($fgDuring)
     "ghostrun exit code 124 (got $($p.ExitCode))"          = $p.ExitCode -eq 124
-    'no process left afterwards'                           = $left.Count -eq 0
+    "no process left afterwards$(if ($left.Count) { ' (still there: ' + ($left.Id -join ',') + ')' })" = $left.Count -eq 0
 }
 $failed = 0
 foreach ($k in $checks.Keys) { $ok = $checks[$k]; if (-not $ok) { $failed++ }; "{0} {1}" -f ($(if ($ok) { 'PASS' } else { 'FAIL' })), $k }

@@ -1,38 +1,41 @@
-// Drives the tray helper's real popup menu, for tray-test.ps1. Runs on the same (hidden) desktop as the helper, so it
-// finds the helper's window and menus and posts it the notification-area events Explorer would send. C# 5 (Add-Type).
-// Prints "MENU ..." lines (the menu as shown) and "CHECK <1|0> <text>" lines that the test turns into PASS/FAIL.
-//   TrayMenuProbe two <exe>  - 2 runs: layout, click-toggle, double-click, Esc, then Stop <exe> through its submenu
-//   TrayMenuProbe one <exe>  - 1 run: layout without "Stop all"
+// Drives the tray helper's real flyout, for tray-test.ps1. Runs on the same (hidden) desktop as the helper, so it finds
+// the helper's windows and posts them what Explorer and the mouse would send: the notification-area icon events, and
+// mouse moves / button presses at the points the flyout reports for each row's parts (TrayFlyout.WM_GETHITPOINT). It
+// reads what the flyout shows from its window text (one line per run). C# 5 (Add-Type).
+// Prints "FLYOUT ..." lines (the flyout as shown) and "CHECK <1|0> <text>" lines that the test turns into PASS/FAIL.
+//   TrayMenuProbe two <exeA> <exeB> - 2 runs: layout, open guard, live timer, inert name/icon, Esc, icon toggle,
+//                                     double-click, deactivation, then Stop <exeB> (the flyout stays open and shrinks)
+//   TrayMenuProbe one <exe>         - 1 run: layout without "Stop all", Esc
+//   TrayMenuProbe mute <exe>        - clicks <exe>'s Mute / Unmute toggle once, prints "AUDIO <before> -> <after>"
+//   TrayMenuProbe stopall           - 2+ runs: "Stop all" asks every run to stop
+//   TrayMenuProbe show [row part]   - opens it and leaves it open (a part held down): for screenshots
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 public static class TrayMenuProbe
 {
-    const uint CallbackMessage = 0x8001; // WM_APP + 1 in TrayIcon.cs
+    const uint CallbackMessage = 0x8001;   // WM_APP + 1 in TrayIcon.cs
+    const uint WM_GETHITPOINT = 0x8002;    // WM_APP + 2 in TrayFlyout.cs
     const uint NIN_SELECT = 0x400, NIN_KEYSELECT = 0x401, WM_CONTEXTMENU = 0x7B, WM_LBUTTONDBLCLK = 0x203;
-    const uint WM_KEYDOWN = 0x100, WM_KEYUP = 0x101, MN_GETHMENU = 0x1E1;
-    const uint VK_RETURN = 0x0D, VK_ESCAPE = 0x1B, VK_DOWN = 0x28;
-    const uint MF_BYPOSITION = 0x400, MF_GRAYED = 0x1, MF_DISABLED = 0x2, MF_HILITE = 0x80, MF_SEPARATOR = 0x800, MF_POPUP = 0x10;
+    const uint WM_ACTIVATE = 0x6, WM_KEYDOWN = 0x100, WM_MOUSEMOVE = 0x200, WM_LBUTTONDOWN = 0x201, WM_LBUTTONUP = 0x202;
+    const uint VK_ESCAPE = 0x1B;
+    const int Label = 1, Icon = 2, Mute = 3, Stop = 4, StopAll = 5;
 
-    delegate bool EnumProc(IntPtr h, IntPtr l);
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string name);
-    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder sb, int n);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
-    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
-    [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr m);
-    [DllImport("user32.dll")] static extern uint GetMenuState(IntPtr m, uint pos, uint flags);
-    [DllImport("user32.dll")] static extern uint GetMenuItemID(IntPtr m, int pos);
-    [DllImport("user32.dll")] static extern IntPtr GetSubMenu(IntPtr m, int pos);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetMenuString(IntPtr m, uint pos, StringBuilder sb, int n, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder sb, int n);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] static extern uint GetDoubleClickTime();
+    [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
 
     static IntPtr s_tray;
-    static uint s_thread;
     static int s_failed;
 
     static void Check(bool ok, string text) { Console.WriteLine("CHECK " + (ok ? "1 " : "0 ") + text); if (!ok) s_failed++; }
@@ -44,180 +47,224 @@ public static class TrayMenuProbe
         return cond();
     }
 
-    static List<IntPtr> MenuWindows()
+    static IntPtr Flyout() { IntPtr h = FindWindow("GhostRunTrayFlyout", null); return h != IntPtr.Zero && IsWindowVisible(h) ? h : IntPtr.Zero; }
+    static bool IsOpen() { return Flyout() != IntPtr.Zero; }
+
+    static string[] Lines()
     {
-        var list = new List<IntPtr>();
-        EnumWindows(delegate (IntPtr h, IntPtr l)
-        {
-            var sb = new StringBuilder(64);
-            uint pid;
-            if (IsWindowVisible(h) && GetClassName(h, sb, 64) > 0 && sb.ToString() == "#32768" && GetWindowThreadProcessId(h, out pid) == s_thread) list.Add(h);
-            return true;
-        }, IntPtr.Zero);
-        return list;
+        IntPtr h = Flyout();
+        if (h == IntPtr.Zero) return new string[0];
+        var sb = new StringBuilder(4096);
+        GetWindowText(h, sb, sb.Capacity);
+        return sb.ToString().Split('\n');
     }
 
-    static bool MenuOpen() { return MenuWindows().Count > 0; }
+    struct Row { public int Index; public string Name, Elapsed, Audio; public bool Stopping; }
 
-    static void Icon(uint ev) { PostMessage(s_tray, CallbackMessage, (IntPtr)((300 << 16) | 300), (IntPtr)ev); }
-
-    static void Key(uint vk)
+    static List<Row> Rows()
     {
-        var w = MenuWindows();
-        IntPtr target = w.Count > 0 ? w[0] : s_tray;
-        PostMessage(target, WM_KEYDOWN, (IntPtr)vk, IntPtr.Zero);
-        PostMessage(target, WM_KEYUP, (IntPtr)vk, (IntPtr)unchecked((int)0xC0000001));
-        Thread.Sleep(200);
-    }
-
-    struct Item { public string Text; public bool Grayed, Separator, Popup, Hilite; public uint Id; public IntPtr Sub; }
-
-    static List<Item> Items(IntPtr m)
-    {
-        var items = new List<Item>();
-        int n = GetMenuItemCount(m);
-        for (int i = 0; i < n; i++)
+        var rows = new List<Row>();
+        foreach (string line in Lines())
         {
-            uint st = GetMenuState(m, (uint)i, MF_BYPOSITION);
-            var sb = new StringBuilder(256);
-            GetMenuString(m, (uint)i, sb, 256, MF_BYPOSITION);
-            IntPtr sub = GetSubMenu(m, i);
-            items.Add(new Item
-            {
-                Text = sb.ToString(), Grayed = (st & (MF_GRAYED | MF_DISABLED)) != 0, Separator = (st & MF_SEPARATOR) != 0,
-                Popup = sub != IntPtr.Zero, Hilite = (st & MF_HILITE) != 0, Id = sub != IntPtr.Zero ? 0 : GetMenuItemID(m, i), Sub = sub,
-            });
+            var m = Regex.Match(line, @"^(\d+): (.*?) \| (.*?) \| audio=(\w+)( \| stopping)?$");
+            if (m.Success) rows.Add(new Row { Index = int.Parse(m.Groups[1].Value), Name = m.Groups[2].Value, Elapsed = m.Groups[3].Value, Audio = m.Groups[4].Value, Stopping = m.Groups[5].Success });
         }
-        return items;
+        return rows;
     }
 
-    static string Describe(Item it)
+    static int RowOf(string exe) { foreach (var r in Rows()) if (r.Name == exe) return r.Index; return -1; }
+    static Row RowNamed(string exe) { foreach (var r in Rows()) if (r.Name == exe) return r; return new Row { Index = -1, Audio = "", Elapsed = "" }; }
+
+    static void IconEvent(uint ev) { PostMessage(s_tray, CallbackMessage, (IntPtr)((300 << 16) | 300), (IntPtr)ev); }
+
+    static bool Open(uint ev, string how)
     {
-        if (it.Separator) return "----";
-        return it.Text + (it.Grayed ? " [grayed]" : "") + (it.Popup ? " [submenu]" : " [id " + it.Id + "]");
+        IconEvent(ev);
+        bool open = WaitFor(IsOpen, 3000);
+        Check(open, "the flyout opens on " + how);
+        return open && WaitFor(delegate { return Rows().Count > 0; }, 1000); // it publishes its rows before it shows
     }
 
-    static void Dump(IntPtr m, string indent)
+    /// <summary>Moves the mouse onto a part of a row and clicks it (button down + up), as a user would.</summary>
+    static bool Click(int row, int part)
     {
-        foreach (var it in Items(m))
-        {
-            Console.WriteLine("MENU " + indent + Describe(it));
-            if (it.Popup) Dump(it.Sub, indent + "    ");
-        }
+        IntPtr h = Flyout();
+        if (h == IntPtr.Zero) return false;
+        long pt = SendMessage(h, WM_GETHITPOINT, (IntPtr)row, (IntPtr)part).ToInt64();
+        if (pt == -1) return false;
+        IntPtr l = (IntPtr)(int)(pt & 0xFFFFFFFF);
+        PostMessage(h, WM_MOUSEMOVE, IntPtr.Zero, l);
+        Thread.Sleep(60);
+        PostMessage(h, WM_LBUTTONDOWN, (IntPtr)1, l);
+        Thread.Sleep(60);
+        PostMessage(h, WM_LBUTTONUP, IntPtr.Zero, l);
+        Thread.Sleep(250);
+        return true;
     }
 
-    static IntPtr OpenTopMenu(uint ev, string how)
-    {
-        Icon(ev);
-        bool open = WaitFor(MenuOpen, 3000);
-        Check(open, "the menu opens on " + how);
-        if (!open) return IntPtr.Zero;
-        Thread.Sleep(150);
-        return SendMessage(MenuWindows()[0], MN_GETHMENU, IntPtr.Zero, IntPtr.Zero);
-    }
+    static void Esc() { IntPtr h = Flyout(); if (h != IntPtr.Zero) PostMessage(h, WM_KEYDOWN, (IntPtr)VK_ESCAPE, IntPtr.Zero); }
 
-    static void CheckLayout(IntPtr m, int runs)
-    {
-        Dump(m, "");
-        var items = Items(m);
-        Check(items.Count > 0 && items[0].Grayed && items[0].Text == "GhostRun — " + runs + " running", "the header is grayed 'GhostRun — " + runs + " running' (got '" + (items.Count > 0 ? items[0].Text : "") + "')");
-        bool noCommand = true;
-        foreach (var it in items) if (!it.Separator && !it.Grayed && !it.Popup) noCommand = false;
-        Check(noCommand, "the top level has no command: every enabled item only opens a submenu");
-        int runItems = 0;
-        bool runsOk = true;
-        foreach (var it in items)
-        {
-            if (!it.Popup || it.Text == "Stop all") continue;
-            runItems++;
-            var sub = Items(it.Sub);
-            string exe = it.Text.Substring(0, Math.Max(0, it.Text.LastIndexOf(" (")));
-            if (!(sub.Count == 3 && sub[0].Grayed && sub[0].Text.StartsWith("ghostrun PID ") && sub[0].Text.Contains("· Running ")
-                  && sub[1].Separator && !sub[2].Grayed && !sub[2].Popup && sub[2].Text == "Stop " + exe)) runsOk = false;
-        }
-        Check(runItems == runs, "one submenu per run (" + runItems + ")");
-        Check(runsOk, "each run's submenu is: grayed 'ghostrun PID n · Running t', separator, 'Stop <exe>'");
-        Item last = items[items.Count - 1];
-        if (runs >= 2)
-        {
-            var sub = last.Popup ? Items(last.Sub) : new List<Item>();
-            Check(last.Popup && last.Text == "Stop all" && items[items.Count - 2].Separator && sub.Count == 1 && sub[0].Text == "Stop all " + runs + " runs" && !sub[0].Popup,
-                "the bottom item is a separated 'Stop all' submenu holding 'Stop all " + runs + " runs'");
-        }
-        else
-        {
-            bool any = false;
-            foreach (var it in items) if (it.Text.StartsWith("Stop all")) any = true;
-            Check(!any, "no 'Stop all' with a single run");
-        }
-    }
+    static void Dump() { foreach (string l in Lines()) Console.WriteLine("FLYOUT " + l); }
 
-    /// <summary>Presses Down until the item matching <paramref name="pred"/> is highlighted.</summary>
-    static bool HighlightItem(IntPtr m, Func<Item, bool> pred)
+    static int GuardMs() { return (int)Math.Min(900, Math.Max(250, GetDoubleClickTime())) + 150; }
+
+    static void CheckLayout(int runs)
     {
-        for (int i = 0; i < 12; i++)
+        Dump();
+        string[] lines = Lines();
+        Check(lines.Length > 0 && lines[0] == "GhostRun — " + runs + " running", "the header reads 'GhostRun — " + runs + " running' (got '" + (lines.Length > 0 ? lines[0] : "") + "')");
+        var rows = Rows();
+        Check(rows.Count == runs, "one row per run (" + rows.Count + ")");
+        bool ok = true;
+        foreach (var r in rows) if (!Regex.IsMatch(r.Elapsed, @"^\d+[smh]") || (r.Audio != "muted" && r.Audio != "unmuted")) ok = false;
+        Check(ok, "every row shows a live elapsed time and the run's audio state (muted by default)");
+        bool hasStopAll = Array.IndexOf(lines, "Stop all") >= 0;
+        IntPtr h = Flyout();
+        bool stopAllPoint = h != IntPtr.Zero && SendMessage(h, WM_GETHITPOINT, (IntPtr)(-1), (IntPtr)StopAll).ToInt64() != -1;
+        if (runs >= 2) Check(hasStopAll && stopAllPoint, "a 'Stop all' button sits in the bottom bar with 2+ runs");
+        else Check(!hasStopAll && !stopAllPoint, "no 'Stop all' with a single run");
+        bool partsOk = true;
+        for (int i = 0; i < rows.Count; i++)
         {
-            foreach (var it in Items(m)) if (it.Hilite && pred(it)) return true;
-            Key(VK_DOWN);
+            long mute = SendMessage(h, WM_GETHITPOINT, (IntPtr)i, (IntPtr)Mute).ToInt64(), stop = SendMessage(h, WM_GETHITPOINT, (IntPtr)i, (IntPtr)Stop).ToInt64();
+            long label = SendMessage(h, WM_GETHITPOINT, (IntPtr)i, (IntPtr)Label).ToInt64();
+            int mx = (int)(mute & 0xFFFF), sx = (int)(stop & 0xFFFF), lx = (int)(label & 0xFFFF);
+            if (mute == -1 || stop == -1 || label == -1 || !(lx < mx && mx < sx)) partsOk = false;
         }
-        return false;
+        Check(partsOk, "each row: name on the left, then the Mute toggle, then Stop on the far right");
     }
 
     public static int Main(string[] args)
     {
-        Console.OutputEncoding = new UTF8Encoding(false); // the menu text has em dashes and middle dots
-        string scenario = args[0], exe = args[1];
+        Console.OutputEncoding = new UTF8Encoding(false); // the flyout text has em dashes and middle dots
+        // Per-monitor aware like the flyout: otherwise Windows scales the client coordinates of the mouse messages this
+        // process posts (e.g. by 120/96), and the clicks land beside the buttons.
+        SetProcessDpiAwarenessContext((IntPtr)(-4));
+        string scenario = args[0];
         WaitFor(delegate { return (s_tray = FindWindow("GhostRunTrayWindow", null)) != IntPtr.Zero; }, 10000);
         Check(s_tray != IntPtr.Zero, "found the tray helper's window on this desktop");
         if (s_tray == IntPtr.Zero) return 1;
-        uint pid;
-        s_thread = GetWindowThreadProcessId(s_tray, out pid);
 
         if (scenario == "one")
         {
-            IntPtr m = OpenTopMenu(NIN_SELECT, "a click");
-            if (m != IntPtr.Zero) { CheckLayout(m, 1); Key(VK_ESCAPE); }
-            Check(WaitFor(delegate { return !MenuOpen(); }, 2000), "Esc closes the menu");
+            if (Open(NIN_SELECT, "a click")) { CheckLayout(1); Esc(); }
+            Check(WaitFor(delegate { return !IsOpen(); }, 2000), "Esc closes the flyout");
             return s_failed;
         }
 
-        // Layout with two runs.
-        IntPtr top = OpenTopMenu(NIN_SELECT, "a click");
-        if (top == IntPtr.Zero) return s_failed;
-        CheckLayout(top, 2);
+        if (scenario == "show")
+        {
+            // For screenshots: opens the flyout and leaves it open, the mouse over row <args[1]>'s part <args[2]>.
+            if (!Open(NIN_SELECT, "a click")) return s_failed;
+            Dump();
+            if (args.Length > 2)
+            {
+                long pt = SendMessage(Flyout(), WM_GETHITPOINT, (IntPtr)int.Parse(args[1]), (IntPtr)int.Parse(args[2])).ToInt64();
+                // A held button: the hover/pressed look stays (a move alone is undone at once by WM_MOUSELEAVE, since no
+                // real cursor is over a window on a hidden desktop).
+                if (pt != -1)
+                {
+                    IntPtr l = (IntPtr)(int)(pt & 0xFFFFFFFF);
+                    PostMessage(Flyout(), WM_LBUTTONDOWN, (IntPtr)1, l);
+                    Thread.Sleep(200);
+                    PostMessage(Flyout(), WM_MOUSEMOVE, (IntPtr)1, l); // after the move Windows synthesizes on SetCapture
+                }
+            }
+            return s_failed;
+        }
 
-        // Clicking the icon again while the menu is open only closes it; the button-up of that click and a
-        // double-click right after must not reopen it.
-        Icon(NIN_SELECT);
-        Check(WaitFor(delegate { return !MenuOpen(); }, 1500), "a click on the icon while the menu is open closes it");
-        Icon(NIN_SELECT);       // the button-up Explorer reports for the click that closed the menu
-        Icon(WM_LBUTTONDBLCLK); // ... and a double-click's second click
-        Thread.Sleep(1200);
-        Check(!MenuOpen(), "the closing click's button-up and a double-click right after do not reopen it");
+        if (scenario == "mute")
+        {
+            string exe = args[1];
+            if (!Open(NIN_SELECT, "a click")) return s_failed;
+            Thread.Sleep(GuardMs());
+            Row before = RowNamed(exe);
+            Check(before.Index >= 0, "the flyout lists " + exe);
+            Click(before.Index, Mute);
+            Row after = RowNamed(exe);
+            Check(after.Audio != before.Audio && (after.Audio == "muted" || after.Audio == "unmuted"), "clicking the speaker toggles the row at once (" + before.Audio + " -> " + after.Audio + ")");
+            Check(IsOpen(), "the flyout stays open after the toggle");
+            Console.WriteLine("AUDIO " + before.Audio + " -> " + after.Audio);
+            Esc();
+            Check(WaitFor(delegate { return !IsOpen(); }, 2000), "Esc closes the flyout");
+            return s_failed;
+        }
 
-        // Right click opens it; Esc dismisses it (as a click elsewhere does).
+        if (scenario == "stopall")
+        {
+            if (!Open(NIN_KEYSELECT, "Enter on the icon")) return s_failed;
+            Thread.Sleep(GuardMs());
+            int n = Rows().Count;
+            Check(n >= 2 && Click(-1, StopAll), "'Stop all' is there with " + n + " runs and was clicked");
+            bool all = WaitFor(delegate { var rs = Rows(); if (rs.Count == 0) return !IsOpen(); foreach (var r in rs) if (!r.Stopping) return false; return true; }, 2000);
+            Check(all, "every row shows 'stopping' (or the flyout closed with the last run)");
+            Console.WriteLine("STOPPED all");
+            WaitFor(delegate { return !IsOpen(); }, 20000);
+            Check(!IsOpen(), "the flyout closes by itself once no run is left");
+            return s_failed;
+        }
+
+        // scenario "two"
+        string exeA = args[1], exeB = args[2];
+        if (!Open(NIN_SELECT, "a click")) return s_failed;
+        CheckLayout(2);
+
+        // The click (or double-click) that opened it must never act: Stop right after opening is ignored.
+        Click(RowOf(exeB), Stop);
+        Check(IsOpen() && !RowNamed(exeB).Stopping, "Stop clicked within the double-click time after opening does nothing");
+
+        // Live timer: the elapsed time ticks while the flyout stays open.
+        string t0 = RowNamed(exeA).Elapsed;
+        Thread.Sleep(2300);
+        string t1 = RowNamed(exeA).Elapsed;
+        Check(t0 != t1 && t1.Length > 0, "the elapsed time updates live while open (" + t0 + " -> " + t1 + ")");
+
+        // The program's name and icon are inert.
+        Click(RowOf(exeA), Label);
+        Click(RowOf(exeA), Icon);
+        var rows = Rows();
+        Check(IsOpen() && rows.Count == 2 && !rows[0].Stopping && !rows[1].Stopping, "clicking a run's name or icon does nothing (still open, nothing stopping)");
+
+        // Esc closes it.
+        Esc();
+        Check(WaitFor(delegate { return !IsOpen(); }, 2000), "Esc closes the flyout");
+
+        // A click on the icon while it is open only closes it; that click's button-up and a double-click right after
+        // must not reopen it.
         Thread.Sleep(1000);
-        if (OpenTopMenu(WM_CONTEXTMENU, "a right click") != IntPtr.Zero) Key(VK_ESCAPE);
-        Check(WaitFor(delegate { return !MenuOpen(); }, 2000), "Esc dismisses it cleanly");
-        Thread.Sleep(1000);
-        Check(!MenuOpen(), "it stays closed");
+        if (Open(WM_CONTEXTMENU, "a right click"))
+        {
+            IconEvent(NIN_SELECT);
+            Check(WaitFor(delegate { return !IsOpen(); }, 1500), "a click on the tray icon while the flyout is open closes it");
+            IconEvent(NIN_SELECT);
+            IconEvent(WM_LBUTTONDBLCLK);
+            Thread.Sleep(1200);
+            Check(!IsOpen(), "the closing click's button-up and a double-click right after do not reopen it");
+        }
 
-        // Stop one run through its submenu, with the keyboard.
-        Thread.Sleep(500);
-        top = OpenTopMenu(NIN_KEYSELECT, "Enter on the icon");
-        if (top == IntPtr.Zero) return s_failed;
-        bool onRun = HighlightItem(top, delegate (Item it) { return it.Popup && it.Text.StartsWith(exe + " ("); });
-        Check(onRun, "Down reaches the run's item " + exe);
-        Key(VK_RETURN);
-        bool subOpen = WaitFor(delegate { return MenuWindows().Count >= 2; }, 2000);
-        Check(subOpen && MenuOpen(), "Enter on the run's item only opens its submenu");
-        IntPtr sub = IntPtr.Zero;
-        foreach (var it in Items(top)) if (it.Popup && it.Text.StartsWith(exe + " (")) sub = it.Sub;
-        bool onStop = sub != IntPtr.Zero && HighlightItem(sub, delegate (Item it) { return it.Text == "Stop " + exe; });
-        Check(onStop, "Down reaches 'Stop " + exe + "' in the submenu");
-        if (onStop) Key(VK_RETURN);
-        Check(WaitFor(delegate { return !MenuOpen(); }, 2000), "choosing Stop closes the menu");
-        Console.WriteLine("STOPPED " + exe);
+        // Losing activation (a click anywhere outside) closes it.
+        Thread.Sleep(1000);
+        if (Open(NIN_KEYSELECT, "Enter on the icon"))
+        {
+            PostMessage(Flyout(), WM_ACTIVATE, (IntPtr)0 /* WA_INACTIVE */, IntPtr.Zero);
+            Check(WaitFor(delegate { return !IsOpen(); }, 1500), "deactivation (a click outside the flyout) closes it");
+        }
+
+        // Stop exactly one run with its own Stop button; the flyout stays open and shrinks to the remaining run.
+        Thread.Sleep(1000);
+        if (!Open(NIN_SELECT, "a click")) return s_failed;
+        RECT big; GetWindowRect(Flyout(), out big);
+        Thread.Sleep(GuardMs());
+        Check(Click(RowOf(exeB), Stop), "clicked Stop on " + exeB);
+        Check(WaitFor(delegate { return RowNamed(exeB).Stopping; }, 1500), exeB + " shows 'stopping' at once");
+        Console.WriteLine("STOPPED " + exeB);
+        bool gone = WaitFor(delegate { return IsOpen() && Rows().Count == 1 && RowOf(exeA) >= 0; }, 20000);
+        Check(gone, "once " + exeB + " has ended, the open flyout lists only " + exeA);
+        RECT small; GetWindowRect(Flyout(), out small);
+        Check(small.Bottom - small.Top < big.Bottom - big.Top && Array.IndexOf(Lines(), "Stop all") < 0,
+            "it shrank (" + (big.Bottom - big.Top) + " -> " + (small.Bottom - small.Top) + " px) and dropped 'Stop all'");
+        Esc();
+        Check(WaitFor(delegate { return !IsOpen(); }, 2000), "Esc closes it");
         return s_failed;
     }
 }

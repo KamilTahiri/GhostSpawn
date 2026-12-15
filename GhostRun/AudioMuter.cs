@@ -66,10 +66,17 @@ internal sealed partial class AudioMuter
     private readonly Dictionary<string, Outside> _outside = new();     // sessions outside the job, by session instance id
     private readonly HashSet<uint> _userMutedPids = new();             // outside processes seen muted: leave them as they are
     private readonly Dictionary<uint, bool> _otherRunPids = new();     // outside pids: true = a process of another ghostrun run
+    private readonly HashSet<string> _staleEndpoints = new(StringComparer.OrdinalIgnoreCase); // endpoints whose state changed
+    private readonly AutoResetEvent _wake = new(false); // a device change or a mute toggle: act now, not at the next poll
+    private int _wantMuting = -1;                       // a pending toggle: -1 none, 0 unmute, 1 mute
+    private bool _muting;                               // under _gate: new and tracked job sessions are muted
+    private bool _jobQueryFailedNoted;
     private int _pollRound;
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private Thread? _thread;
     private nint _sinkPtr;   // our IAudioSessionNotification, as handed to the session managers
+    private nint _deviceSinkPtr; // our IMMNotificationClient, as handed to the device enumerator
+    private IMMDeviceEnumerator? _enumerator;
     private volatile bool _stopping;
     private bool _systemSoundsNoted;
 
@@ -88,12 +95,34 @@ internal sealed partial class AudioMuter
     /// <param name="trackOnly">Watchdog mode: only hold references to the job's sessions (no muting, no journal),
     /// so they can still be restored after the processes are gone.</param>
     /// <param name="onJournaled">Called once, on a pool thread, after the first journal entry was written.</param>
-    public AudioMuter(JobObject job, Action<string>? log, bool trackOnly = false, Action? onJournaled = null)
+    /// <param name="startMuted">Normal mode: false for --allow-audio. The job's sessions are then tracked but left as they
+    /// are, until <see cref="RequestMuting"/> (the tray icon's toggle) turns muting on.</param>
+    public AudioMuter(JobObject job, Action<string>? log, bool trackOnly = false, Action? onJournaled = null, bool startMuted = true)
     {
         _job = job;
         _log = log;
         _trackOnly = trackOnly;
         _onJournaled = onJournaled;
+        _muting = !trackOnly && startMuted;
+    }
+
+    /// <summary>True while the job's sessions are being muted (normal mode).</summary>
+    public bool Muting { get { lock (_gate) return _muting; } }
+
+    /// <summary>Called on the audio thread after <see cref="RequestMuting"/> took effect, with the new state.</summary>
+    public Action<bool>? MutingChanged { get; set; }
+
+    /// <summary>
+    /// Turns muting of the job on or off while the run goes on (the tray icon's Mute / Unmute). Returns at once; the
+    /// audio thread applies it. Off: every session of the job goes back to its own pre-ghostrun state and new sessions
+    /// are left alone. On: every session of the job is muted again, and so is every new one. Either way the sessions stay
+    /// tracked, so the restore when the run ends is the same however often this was toggled.
+    /// </summary>
+    public void RequestMuting(bool on)
+    {
+        if (_trackOnly || _stopping) return;
+        Volatile.Write(ref _wantMuting, on ? 1 : 0);
+        _wake.Set();
     }
 
     /// <summary>Normal mode: called on the restore, once the sessions of the killed processes have expired and before
@@ -148,20 +177,27 @@ internal sealed partial class AudioMuter
             Marshal.QueryInterface(unknown, in iid, out _sinkPtr);
             Marshal.Release(unknown);
 
-            IMMDeviceEnumerator? enumerator = null;
             int polls = 0;
             using var store = _trackOnly ? null : PersistedMute.Watcher.TryCreate();
-            WaitHandle[] wake = store is null ? [_stop] : [_stop, store.Changed];
-            bool storeChanged = false;
+            WaitHandle[] wake = store is null ? [_stop, _wake] : [_stop, _wake, store.Changed];
+            bool storeChanged = false, woken = false;
             do
             {
                 try
                 {
-                    bool refresh = _trackOnly || polls++ % DeviceRefreshPolls == 0;
+                    int want = Interlocked.Exchange(ref _wantMuting, -1);
+                    if (want >= 0) ApplyMuting(want == 1);
+                    // A device notification or a toggle (woken) looks at the endpoints right away: a session on a device
+                    // that just appeared or became the default must not wait for the next periodic refresh.
+                    bool refresh = _trackOnly || woken || polls++ % DeviceRefreshPolls == 0;
                     if (refresh)
                     {
-                        enumerator ??= CreateEnumerator();
-                        AttachNewEndpoints(enumerator);
+                        if (_enumerator is null)
+                        {
+                            _enumerator = CreateEnumerator();
+                            WatchDevices(_enumerator);
+                        }
+                        AttachNewEndpoints(_enumerator);
                         Ready.Set();
                     }
                     else if (!storeChanged)
@@ -178,7 +214,8 @@ internal sealed partial class AudioMuter
                 }
                 int woke = WaitHandle.WaitAny(wake, _trackOnly ? TrackPollMs : SafetyPollMs);
                 if (woke == 0) break;
-                storeChanged = woke == 1;
+                woken = woke == 1;
+                storeChanged = woke == 2;
             } while (true);
 
             Detach();
@@ -219,16 +256,58 @@ internal sealed partial class AudioMuter
         lock (_gate) return _managers.Values.ToArray();
     }
 
-    /// <summary>Registers the notification on every active playback endpoint not seen yet, after enumerating its existing sessions.</summary>
+    /// <summary>
+    /// Asks the device enumerator for endpoint events (IMMNotificationClient): a device that is plugged in, enabled or
+    /// made the default is attached at once instead of at the next periodic refresh (up to ~2 s of unmuted sound when an
+    /// app follows the default device), and an endpoint whose state changed gets a fresh session manager.
+    /// </summary>
+    private void WatchDevices(IMMDeviceEnumerator enumerator)
+    {
+        try
+        {
+            nint unknown = Wrappers.GetOrCreateComInterfaceForObject(new DeviceSink(this), CreateComInterfaceFlags.None);
+            Guid iid = typeof(IMMNotificationClient).GUID;
+            Marshal.QueryInterface(unknown, in iid, out nint sink);
+            Marshal.Release(unknown);
+            int hr = enumerator.RegisterEndpointNotificationCallback(sink);
+            if (hr < 0) { Marshal.Release(sink); _log?.Invoke($"audio: RegisterEndpointNotificationCallback failed 0x{hr:X8}; device changes are found by polling"); return; }
+            _deviceSinkPtr = sink;
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"audio: device notifications unavailable ({ex.Message}); device changes are found by polling");
+        }
+    }
+
+    /// <summary>Called on an audio-service thread for an endpoint event. Never blocks: the audio thread does the work.</summary>
+    internal void OnDeviceEvent(nint deviceId, string what)
+    {
+        if (_stopping) return;
+        string? id = deviceId == 0 ? null : Marshal.PtrToStringUni(deviceId);
+        if (id is not null && what != "default") lock (_gate) _staleEndpoints.Add(id);
+        _wake.Set();
+    }
+
+    /// <summary>
+    /// Registers the notification on every active playback endpoint not seen yet, after enumerating its existing sessions.
+    /// An endpoint that is no longer active, or whose state changed since the last look (a headset or jack unplugged and
+    /// plugged back in), is detached: its session manager belongs to the old device instance and would never report the
+    /// sessions an app opens on the device once it is back. It is attached again, fresh, while it is active.
+    /// </summary>
     private void AttachNewEndpoints(IMMDeviceEnumerator enumerator)
     {
         if (enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, out var devices) < 0) return;
         devices.GetCount(out uint count);
+        var ids = new List<(string Id, IMMDevice Device)>();
         for (uint i = 0; i < count; i++)
         {
             if (devices.Item(i, out var device) < 0) continue;
             device.GetId(out nint idPtr);
-            string id = TakeString(idPtr) ?? $"#{i}";
+            ids.Add((TakeString(idPtr) ?? $"#{i}", device));
+        }
+        DetachEndpoints(ids.Select(d => d.Id).ToHashSet(StringComparer.OrdinalIgnoreCase));
+        foreach (var (id, device) in ids)
+        {
             lock (_gate) { if (_managers.ContainsKey(id)) { EnumerateExisting(_managers[id], "poll"); continue; } }
             if (device.Activate(typeof(IAudioSessionManager2).GUID, CLSCTX_ALL, 0, out nint p) < 0) continue;
             var manager = Wrap<IAudioSessionManager2>(p);
@@ -243,8 +322,31 @@ internal sealed partial class AudioMuter
         }
     }
 
+    /// <summary>Drops the managers of endpoints that are not in <paramref name="active"/> or whose state changed.</summary>
+    private void DetachEndpoints(HashSet<string> active)
+    {
+        List<(string Id, IAudioSessionManager2 Manager)> drop;
+        lock (_gate)
+        {
+            drop = _managers.Where(kv => !active.Contains(kv.Key) || _staleEndpoints.Contains(kv.Key)).Select(kv => (kv.Key, kv.Value)).ToList();
+            foreach (var (id, _) in drop) _managers.Remove(id);
+            _staleEndpoints.Clear();
+        }
+        foreach (var (id, manager) in drop)
+        {
+            manager.UnregisterSessionNotification(_sinkPtr); // fails harmlessly on an invalidated device
+            _log?.Invoke($"audio: endpoint {Short(id)} changed state; {(active.Contains(id) ? "watching it again with a fresh session manager" : "will watch it again when it is back")}");
+        }
+    }
+
     private void Detach()
     {
+        if (_deviceSinkPtr != 0 && _enumerator is not null)
+        {
+            _enumerator.UnregisterEndpointNotificationCallback(_deviceSinkPtr);
+            Marshal.Release(_deviceSinkPtr);
+            _deviceSinkPtr = 0;
+        }
         foreach (var m in Snapshot())
         {
             int hr = m.UnregisterSessionNotification(_sinkPtr); // releases the manager's reference to our sink
@@ -252,6 +354,38 @@ internal sealed partial class AudioMuter
         }
         lock (_gate) _managers.Clear();
         if (_sinkPtr != 0) { Marshal.Release(_sinkPtr); _sinkPtr = 0; }
+    }
+
+    /// <summary>The tray icon's Mute / Unmute, on the audio thread (see <see cref="RequestMuting"/>).</summary>
+    private void ApplyMuting(bool on)
+    {
+        int changed = 0, failed = 0;
+        lock (_gate)
+        {
+            if (_stopping || _muting == on) return;
+            _muting = on;
+            foreach (var m in _muted.Values)
+            {
+                // Off: back to the app's own state from before ghostrun (normally unmuted); on: muted.
+                int hr = m.Volume.SetMute(on || m.OriginallyMuted ? 1 : 0, EventContext);
+                if (hr < 0) { failed++; continue; } // a session whose process has exited
+                changed++;
+                if (on && !m.OriginallyMuted) Journal(m.AppKey);
+            }
+            if (on) foreach (var app in _muted.Values.Select(m => m.AppKey).Distinct(StringComparer.OrdinalIgnoreCase)) GuardOutside(app);
+        }
+        // Muting again: also take every session of the job that exists right now, in case one was not tracked yet.
+        if (on) foreach (var m in Snapshot()) EnumerateExisting(m, "re-mute");
+        _log?.Invoke($"audio: {(on ? "muting" : "unmuted")} the job's audio on request at +{_clock.ElapsedMilliseconds} ms " +
+                     $"({changed} session(s) changed{(failed > 0 ? $", {failed} already gone" : "")})");
+        MutingChanged?.Invoke(on);
+    }
+
+    /// <summary>Records that this run muted <paramref name="appKey"/>; the first time, starts the watchdog.</summary>
+    private void Journal(string appKey)
+    {
+        AudioJournal.Add(appKey);
+        if (Interlocked.Exchange(ref _journaled, 1) == 0 && _onJournaled is { } cb) ThreadPool.QueueUserWorkItem(_ => cb());
     }
 
     private void EnumerateExisting(IAudioSessionManager2 manager, string via)
@@ -297,6 +431,7 @@ internal sealed partial class AudioMuter
         // Fails for sessions shared by several processes: those are never ours alone.
         if (session.GetProcessId(out uint pid) != S_OK) return;
         pids ??= JobPids();
+        if (pids is null) return; // the job could not be read: classify nothing (a poll retries), never "outside"
         if (!pids.Contains(pid))
         {
             if (!_trackOnly) HandleOutside(session, pid, via);
@@ -322,26 +457,34 @@ internal sealed partial class AudioMuter
             session.GetState(out int state);
             var volume = (ISimpleAudioVolume)session;
             volume.GetMute(out int wasMuted);
-            int hr = volume.SetMute(1, EventContext);
-            double muteUs = Stopwatch.GetElapsedTime(t0).TotalMicroseconds;
-            if (hr < 0)
+            bool mute = _muting;
+            if (mute)
             {
-                _log?.Invoke($"audio: SetMute failed for pid {pid}: 0x{hr:X8}");
-                return;
+                int hr = volume.SetMute(1, EventContext);
+                if (hr < 0)
+                {
+                    _log?.Invoke($"audio: SetMute failed for pid {pid}: 0x{hr:X8}");
+                    return;
+                }
             }
+            double muteUs = Stopwatch.GetElapsedTime(t0).TotalMicroseconds;
 
             session.GetSessionIdentifier(out nint idPtr);
             string appKey = AppKey(TakeString(idPtr) ?? instance);
             bool original = wasMuted != 0 && !AudioJournal.Contains(appKey); // journal: muted by a killed ghostrun
-            if (!original)
-            {
-                // Only apps that must be unmuted again need a journal entry: an app that was muted stays right
-                // even if nobody restores it.
-                AudioJournal.Add(appKey);
-                if (Interlocked.Exchange(ref _journaled, 1) == 0 && _onJournaled is { } cb) ThreadPool.QueueUserWorkItem(_ => cb());
-            }
+            // Only apps that must be unmuted again need a journal entry: an app that was muted stays right even if nobody
+            // restores it. Not muting (--allow-audio, or unmuted from the tray): the session is only tracked, so that a
+            // later Mute reaches it; one that starts with a mute a killed ghostrun left behind gets its own state back.
+            if (mute && !original) Journal(appKey);
+            else if (!mute && wasMuted != 0 && !original) volume.SetMute(0, EventContext);
             _muted[instance] = new Muted(volume, pid, appKey, original);
             _appOriginallyMuted.TryAdd(appKey, original); // the first session of the app tells its pre-ghostrun state
+            if (!mute)
+            {
+                _log?.Invoke($"audio: tracking session of pid {pid} ({ShortApp(appKey)}) via {via} at +{_clock.ElapsedMilliseconds} ms, " +
+                             $"not muted (audio allowed), originally {(original ? "muted" : "unmuted")}");
+                return;
+            }
             if (via == "notification") MutedByNotification++; else MutedByEnumeration++;
             _log?.Invoke($"audio: muted session of pid {pid} ({ShortApp(appKey)}) via {via} at +{_clock.ElapsedMilliseconds} ms " +
                          $"(SetMute {muteUs:0} us after the check), stream was {(state == 1 ? "already playing" : "not started yet")}, " +
@@ -439,10 +582,22 @@ internal sealed partial class AudioMuter
         }
     }
 
-    private HashSet<uint> JobPids()
+    /// <summary>
+    /// The job's processes, or null if the job cannot be read (closed during the shutdown, or an error). Never an empty
+    /// set in that case: that would make every session of the job look like the user's own copy outside of it.
+    /// </summary>
+    private HashSet<uint>? JobPids()
     {
         try { return new HashSet<uint>(_job.ProcessIds); }
-        catch { return new HashSet<uint>(); } // job already closed
+        catch (Exception ex)
+        {
+            lock (_gate)
+            {
+                if (!_stopping && !_jobQueryFailedNoted) _log?.Invoke($"audio: could not list the job's processes ({ex.Message}); sessions are left alone until it works");
+                _jobQueryFailedNoted = true;
+            }
+            return null;
+        }
     }
 
     private void Restore()
@@ -595,6 +750,21 @@ internal sealed partial class AudioMuter
             owner.OnSessionCreated(newSession);
             return S_OK;
         }
+    }
+
+    /// <summary>The COM object the device enumerator calls back into (endpoint added/removed/state/default changes).</summary>
+    [GeneratedComClass]
+    internal sealed partial class DeviceSink(AudioMuter owner) : IMMNotificationClient
+    {
+        public int OnDeviceStateChanged(nint deviceId, uint newState) { owner.OnDeviceEvent(deviceId, "state"); return S_OK; }
+        public int OnDeviceAdded(nint deviceId) { owner.OnDeviceEvent(deviceId, "added"); return S_OK; }
+        public int OnDeviceRemoved(nint deviceId) { owner.OnDeviceEvent(deviceId, "removed"); return S_OK; }
+        public int OnDefaultDeviceChanged(int flow, int role, nint defaultDeviceId)
+        {
+            if (flow == eRender) owner.OnDeviceEvent(defaultDeviceId, "default");
+            return S_OK;
+        }
+        public int OnPropertyValueChanged(nint deviceId, PROPERTYKEY key) => S_OK;
     }
 }
 

@@ -25,7 +25,8 @@ const string Usage = """
                              GPU frames never reach a hidden desktop (blank/partial capture)
       -g, --keep-gpu         With --screenshot: leave WPF hardware rendering alone
       -a, --allow-audio      Do not mute the command's audio (muted by default; the original
-                             mute state of each app is restored when ghostrun exits)
+                             mute state of each app is restored when ghostrun exits). Agents:
+                             only when the user asked to hear the app
           --no-tray          Do not show the notification-area icon for this run
       -h, --help             Show this help
 
@@ -35,9 +36,9 @@ const string Usage = """
     If the same exe already runs outside ghostrun, stderr gets "ghostrun: warning: already-running"
     (and "likely-handoff" if the command then exits 0 within 10 s without a window), since that
     copy may take the launch over. GHOSTRUN_NO_INSTANCE_WARNING=1 turns this off.
-    While runs are active, a ghost icon in the notification area lists them; its menu can stop
-    one or all (that run then cleans up and exits with 130). It goes away with the last run.
-    --no-tray or GHOSTRUN_NO_TRAY=1 turns it off.
+    While runs are active, a ghost icon in the notification area lists them; its flyout can
+    mute/unmute a run live and stop one or all (that run then cleans up and exits with 130).
+    It goes away with the last run. --no-tray or GHOSTRUN_NO_TRAY=1 turns it off.
 
     Examples:
       ghostrun -- notepad.exe

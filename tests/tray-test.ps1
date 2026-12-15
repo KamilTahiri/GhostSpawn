@@ -6,11 +6,14 @@
 #     no watchdog left.
 #  4. --no-tray and GHOSTRUN_NO_TRAY=1 start no helper.
 #  5. A helper that cannot start (bad desktop) neither fails nor delays the run.
-#  6. The menu (hidden desktop only; tests\fixtures\TrayMenuProbe.cs posts the helper the events Explorer sends and
-#     reads its real popup menu): a grayed header, one submenu per run, no command at the top level, "Stop all" only
-#     as a separated submenu with 2+ runs; a click on the icon while the menu is open closes it, and neither the
-#     button-up of that click nor a double-click reopens it; Esc dismisses it; "Stop <exe>" in a run's submenu stops
-#     exactly that run (130) while the other keeps running.
+#  6. The flyout (hidden desktop only; tests\fixtures\TrayMenuProbe.cs posts the helper the events Explorer sends,
+#     clicks the flyout's parts at the points it reports, and reads what it shows from its window text): one row per
+#     run with a live elapsed time and the audio state, Stop all only with 2+ runs; a click within the double-click time
+#     after opening does nothing; the time ticks while open; the name and icon are inert; Esc, a click on the icon and
+#     deactivation (a click outside) close it, and neither the closing click's button-up nor a double-click reopens it;
+#     a row's Stop stops exactly that run (130) while the flyout stays open and shrinks; its speaker toggles the run's
+#     real audio session off and on (the run does it, through its own events) with nothing left over after the run;
+#     Stop all stops every run.
 # Isolation: GHOSTRUN_HOME is a temp folder, so this test has its own registry, journals and tray mutex, and never
 # meets a helper of the user's own runs. By default every helper starts on a hidden desktop that this test holds
 # (GHOSTRUN_TRAY_DESKTOP), where Windows has no notification area: no icon ever reaches your taskbar. -Visible runs
@@ -151,17 +154,20 @@ try {
     Check (@($note | Where-Object { $_ -match 'tray: (could not start the helper|helper pid \d+ started)' }).Count -eq 1) "bad tray desktop: the attempt is only logged under -v"
     $null = Wait-Until { (OurTrays).Count -eq 0 } 8000
 
-    # --- 6. the menu -------------------------------------------------------------------------------------------------
-    if ($Visible) { "SKIP menu: it would open on your screen (run without -Visible)" }
+    # --- 6. the flyout ------------------------------------------------------------------------------------------------
+    if ($Visible) { "SKIP flyout: it would open on your screen (run without -Visible)" }
     else {
-        function Probe-Menu([string]$scenario, [string]$exeName) {
-            $m = Start-Ghost @('--no-tray', '-d', $desk, '-t', '60') @("`"$menuProbe`"", $scenario, $exeName)
+        function Probe-Flyout([string]$scenario, [string[]]$probeArgs) {
+            Start-Sleep -Milliseconds 1000   # past the reopen guard: a click right after the last close is (rightly) ignored
+            $m = Start-Ghost @('--no-tray', '-d', $desk, '-t', '90') (@("`"$menuProbe`"", $scenario) + $probeArgs)
             $m.Proc.WaitForExit()
-            foreach ($line in @(Get-Content "$($m.Err).out" -Encoding UTF8)) {
-                if ($line -match '^CHECK (\d) (.*)$') { Check ($Matches[1] -eq '1') "menu ($scenario): $($Matches[2])" }
-                elseif ($line -match '^MENU (.*)$') { "  | $($Matches[1])" }
+            $out = @(Get-Content "$($m.Err).out" -Encoding UTF8)
+            foreach ($line in $out) {
+                if ($line -match '^CHECK (\d) (.*)$') { Check ($Matches[1] -eq '1') "flyout ($scenario): $($Matches[2])" | Out-Host }
+                elseif ($line -match '^FLYOUT (.*)$') { "  | $($Matches[1])" | Out-Host }
             }
-            Check ($m.Proc.ExitCode -eq 0) "menu ($scenario): the probe finished (exit $($m.Proc.ExitCode))"
+            Check ($m.Proc.ExitCode -eq 0) "flyout ($scenario): the probe finished (exit $($m.Proc.ExitCode))" | Out-Host
+            $out   # for the caller (AUDIO / STOPPED lines); the checks above went to the screen
         }
         function Stop-Run($run) {
             $e = Get-ChildItem (Join-Path $home_ 'runs') -Filter "$($run.Proc.Id).*.job" | Select-Object -First 1
@@ -171,26 +177,63 @@ try {
         $logBefore = (LogLines).Count
         function NewLog { @(LogLines | Select-Object -Skip $logBefore) }
         $leafA = Split-Path $probe -Leaf; $leafB = Split-Path $probeB -Leaf
-        $ra = Start-Ghost @('-t', '90') @("`"$probe`"", 'sleep', '80')
-        $rb = Start-Ghost @('-t', '90') @("`"$probeB`"", 'sleep', '80')
+
+        # 6a. two runs: layout, guards, live timer, dismissal, and Stop of exactly one run
+        $ra = Start-Ghost @('-t', '120') @("`"$probe`"", 'sleep', '110')
+        $rb = Start-Ghost @('-t', '120') @("`"$probeB`"", 'sleep', '110')
         $two = Wait-Until { @(NewLog | Where-Object { $_ -match '\] 2 active run\(s\)' }).Count -gt 0 } 10000
-        Check $two "menu: the helper lists both runs"
-        Probe-Menu 'two' $leafB
+        Check $two "flyout: the helper lists both runs"
         $sw = [Diagnostics.Stopwatch]::StartNew()
+        $null = Probe-Flyout 'two' @($leafA, $leafB)
         $bExited = $rb.Proc.WaitForExit(20000)
-        Check ($bExited -and $rb.Proc.ExitCode -eq 130) "menu: 'Stop $leafB' ended that run with 130 after $($sw.ElapsedMilliseconds) ms (got $(if ($bExited) { $rb.Proc.ExitCode } else { 'still running' }))"
-        Check (-not $ra.Proc.HasExited) "menu: the other run ($leafA) keeps running"
+        Check ($bExited -and $rb.Proc.ExitCode -eq 130) "flyout: Stop on $leafB's row ended that run with 130 (got $(if ($bExited) { $rb.Proc.ExitCode } else { 'still running' }))"
+        Check (-not $ra.Proc.HasExited) "flyout: the other run ($leafA) keeps running"
         $stops = @(NewLog | Where-Object { $_ -match 'stop requested for pid' })
-        Check ($stops.Count -eq 1 -and $stops[0] -match [regex]::Escape($leafB)) "menu: exactly one stop was requested, for $leafB ($($stops.Count))"
-        Check (@(NewLog | Where-Object { $_ -match 'right after the menu closed: ignored' }).Count -ge 1) "menu: the helper logged ignoring the clicks right after the menu closed"
-        $one = Wait-Until { @(NewLog | Where-Object { $_ -match '\] 1 active run\(s\)' }).Count -gt 0 } 5000
-        Probe-Menu 'one' $leafA
-        Check (-not $ra.Proc.HasExited) "menu: opening and dismissing the menu stopped nothing"
-        Stop-Run $ra
-        $aExited = $ra.Proc.WaitForExit(20000)
-        Check ($aExited -and $ra.Proc.ExitCode -eq 130) "menu: the remaining run stops through its event (exit $(if ($aExited) { $ra.Proc.ExitCode } else { 'still running' }))"
+        Check ($stops.Count -eq 1 -and $stops[0] -match [regex]::Escape($leafB)) "flyout: exactly one stop was requested, for $leafB ($($stops.Count))"
+        Check (@(NewLog | Where-Object { $_ -match 'flyout: Stop clicked right after opening: ignored' }).Count -ge 1) "flyout: the helper logged ignoring the Stop clicked right after opening"
+        Check (@(NewLog | Where-Object { $_ -match "flyout: click on $([regex]::Escape($leafA))'s (name|icon): nothing to do" }).Count -eq 2) "flyout: the clicks on the name and icon did nothing"
+        Check (@(NewLog | Where-Object { $_ -match 'right after the flyout closed: ignored' }).Count -ge 1) "flyout: the helper logged ignoring the icon clicks right after it closed"
+        foreach ($why in 'Esc', 'tray icon clicked', 'clicked outside') {
+            Check (@(NewLog | Where-Object { $_ -match "flyout: closed \($why\)" }).Count -ge 1) "flyout: closed by '$why'"
+        }
+        $null = Probe-Flyout 'one' @($leafA)
+        Check (-not $ra.Proc.HasExited) "flyout: opening and dismissing it stopped nothing"
+
+        # 6b. the speaker toggles the run's real audio: unmute, then mute again, through the flyout
+        $rp = Start-Ghost @('-v', '-t', '120') @("`"$player`"", '110')
+        $muted = Wait-Until { Select-String -Path $rp.Err -Pattern 'audio: muted session of pid (\d+)' -Quiet -ErrorAction SilentlyContinue } 15000
+        $pchild = [int](Select-String -Path $rp.Err -Pattern 'CreateProcessW -> pid (\d+)' | Select-Object -First 1).Matches[0].Groups[1].Value
+        function PlayerMute { @([GhostRunTests.AudioSessions]::List() | Where-Object { $_.Pid -eq $pchild } | ForEach-Object { $_.Muted }) }
+        Check ($muted -and (PlayerMute) -contains $true) "flyout audio: the wrapped player (pid $pchild) starts muted ($((PlayerMute) -join ','))"
+        $leafP = Split-Path $player -Leaf
+        $out = Probe-Flyout 'mute' @($leafP)
+        $unmuted = Wait-Until { $m = PlayerMute; $m.Count -gt 0 -and -not ($m -contains $true) } 3000
+        Check (($out -match '^AUDIO muted -> unmuted').Count -eq 1 -and $unmuted) "flyout audio: the speaker unmuted the real session ($((PlayerMute) -join ','))"
+        $out = Probe-Flyout 'mute' @($leafP)
+        $remuted = Wait-Until { $m = PlayerMute; $m.Count -gt 0 -and -not ($m -contains $false) } 3000
+        Check (($out -match '^AUDIO unmuted -> muted').Count -eq 1 -and $remuted) "flyout audio: the speaker muted it again ($((PlayerMute) -join ','))"
+        Check (@(Get-Content $rp.Err | Where-Object { $_ -match '^ghostrun: audio (un)?muted from the tray icon' }).Count -eq 2) "flyout audio: the run itself did both changes (its stderr)"
+        $null = Probe-Flyout 'mute' @($leafP)   # unmuted when it ends: the restore must still leave nothing behind
+        $null = Wait-Until { $m = PlayerMute; $m.Count -gt 0 -and -not ($m -contains $true) } 3000
+        Stop-Run $rp
+        $pExited = $rp.Proc.WaitForExit(20000)
+        Check ($pExited -and $rp.Proc.ExitCode -eq 130) "flyout audio: the run stops cleanly (exit $(if ($pExited) { $rp.Proc.ExitCode } else { 'still running' }))"
+        Check (-not ((Test-Path $journal) -and (Get-Content $journal -Raw) -match [regex]::Escape($leafP))) "flyout audio: no journal entry left after toggling"
+        $copy = Start-Process $player -ArgumentList '8' -WindowStyle Hidden -PassThru
+        $m = @(); for ($i = 0; $i -lt 100 -and $m.Count -eq 0 -and -not $copy.HasExited; $i++) { $m = @([GhostRunTests.AudioSessions]::List() | Where-Object { $_.Pid -eq $copy.Id } | ForEach-Object { $_.Muted }); if ($m.Count -eq 0) { Start-Sleep -Milliseconds 100 } }
+        Stop-Process -Id $copy.Id -Force -ErrorAction SilentlyContinue
+        Check ($m.Count -gt 0 -and -not ($m -contains $true)) "flyout audio: a copy of the player started afterwards is not muted ($($m -join ','))"
+
+        # 6c. Stop all
+        $rc = Start-Ghost @('-t', '120') @("`"$probeB`"", 'sleep', '110')
+        $three = Wait-Until { @(NewLog | Where-Object { $_ -match '\] 2 active run\(s\)' }).Count -ge 2 } 10000
+        $null = Probe-Flyout 'stopall' @()
+        $aDone = $ra.Proc.WaitForExit(20000); $cDone = $rc.Proc.WaitForExit(20000)
+        Check ($aDone -and $cDone -and $ra.Proc.ExitCode -eq 130 -and $rc.Proc.ExitCode -eq 130) "flyout: 'Stop all' ended both runs with 130 ($($ra.Proc.ExitCode), $($rc.Proc.ExitCode))"
+        Check (@(NewLog | Where-Object { $_ -match 'flyout: Stop all 2 runs' }).Count -eq 1) "flyout: the helper logged 'Stop all 2 runs'"
         $null = Wait-Until { (OurTrays).Count -eq 0 } 9000
-        Check (@(NewLog | Where-Object { $_ -match 'glyph \d+x\d+ at \d+ dpi for a (light|dark) taskbar' }).Count -ge 1) "menu: the helper drew its glyph at the small-icon size for the taskbar theme"
+        Check ((OurTrays).Count -eq 0) "flyout: the helper exited after the last run"
+        Check (@(NewLog | Where-Object { $_ -match 'glyph \d+x\d+ at \d+ dpi for a (light|dark) taskbar' }).Count -ge 1) "flyout: the helper drew its glyph at the small-icon size for the taskbar theme"
     }
 }
 finally {

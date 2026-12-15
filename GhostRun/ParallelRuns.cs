@@ -12,19 +12,25 @@ namespace GhostRun;
 /// in %USERPROFILE%\.ghostrun\runs\&lt;pid&gt;.&lt;start&gt;.job before its command starts, and a run checks an outside process
 /// against the jobs listed there. Files of runs that are gone (killed) are deleted by whoever finds them.
 ///
-/// Next to it, &lt;pid&gt;.&lt;start&gt;.info names the command (for the tray icon's menu, see <see cref="TrayIcon"/>; a second
-/// line "no-tray" keeps a run started with --no-tray out of the icon's list and lifetime), and every
-/// run owns the named event <see cref="StopEventName"/>: setting it asks that run to end its command and clean up as
-/// on a timeout. The .job format is unchanged, so ghostrun 0.3.x runs still read it.
+/// Next to it, &lt;pid&gt;.&lt;start&gt;.info describes the run for the tray icon's flyout (see <see cref="TrayIcon"/>): the
+/// command on its first line, then optional lines "no-tray" (a run started with --no-tray stays out of the icon's list and
+/// lifetime), "path=&lt;exe&gt;" (whose icon the flyout draws) and "audio=muted|unmuted" (the live state, rewritten when it
+/// changes). Every run owns the named events <see cref="StopEventName"/> (setting it asks that run to end its command and
+/// clean up as on a timeout) and <see cref="MuteEventName"/> / <see cref="UnmuteEventName"/> (the run mutes or unmutes
+/// its job's audio, see <see cref="AudioMuter.RequestMuting"/>; the tray never touches audio itself). The .job format is
+/// unchanged, so ghostrun 0.3.x runs still read it.
 /// </summary>
 internal static class ParallelRuns
 {
     private static readonly string Folder = Path.Combine(JournalStore.Folder, "runs");
 
     /// <summary>A run that is active right now, as the tray icon lists it.</summary>
-    public sealed record RunInfo(int OwnerPid, long StartTicks, string Command, bool NoTray = false)
+    /// <param name="Audio">"muted", "unmuted", or "" for a run that does not say (ghostrun 0.4.0 and older).</param>
+    public sealed record RunInfo(int OwnerPid, long StartTicks, string Command, bool NoTray = false, string ExePath = "", string Audio = "")
     {
         public string StopEvent => StopEventName(OwnerPid, StartTicks);
+        public string MuteEvent => MuteEventName(OwnerPid, StartTicks);
+        public string UnmuteEvent => UnmuteEventName(OwnerPid, StartTicks);
         public DateTime StartedUtc => new(StartTicks, DateTimeKind.Utc);
     }
 
@@ -34,18 +40,25 @@ internal static class ParallelRuns
     /// <summary>Name of the event that asks run <paramref name="ownerPid"/> to stop (Local\: this session only).</summary>
     public static string StopEventName(int ownerPid, long startTicks) => $@"Local\GhostRun.Stop.{ownerPid}.{startTicks}";
 
+    /// <summary>Names of the events that ask run <paramref name="ownerPid"/> to mute / unmute its job's audio.</summary>
+    public static string MuteEventName(int ownerPid, long startTicks) => $@"Local\GhostRun.Mute.{ownerPid}.{startTicks}";
+    public static string UnmuteEventName(int ownerPid, long startTicks) => $@"Local\GhostRun.Unmute.{ownerPid}.{startTicks}";
+
     /// <summary>Publishes this run's job; dispose to withdraw it. Never throws: without it only the safeguard is lost.</summary>
     /// <param name="command">What the tray menu shows for this run (the program's file name).</param>
     /// <param name="noTray">The run opted out of the tray icon: the icon neither lists it nor stays up for it.</param>
-    public static IDisposable Register(string jobName, string command, bool noTray, Action<string>? log)
+    /// <param name="exePath">The program's full path (its icon in the flyout), or null.</param>
+    /// <param name="audio">"muted" or "unmuted": the run's audio state at the start.</param>
+    public static IDisposable Register(string jobName, string command, bool noTray, Action<string>? log, string? exePath = null, string audio = "muted")
     {
         string path = Path.Combine(Folder, $"{Environment.ProcessId}.{OwnStartTicks}.job");
         string info = Path.ChangeExtension(path, ".info");
+        s_info = (info, command, noTray, exePath);
         try
         {
             Directory.CreateDirectory(Folder);
             LiveOthers(); // prune entries of killed runs that nobody has come across yet
-            WriteAtomic(info, noTray ? $"{command}\nno-tray" : command); // first: whoever sees the .job can read the .info
+            WriteAtomic(info, InfoText(audio)); // first: whoever sees the .job can read the .info
             WriteAtomic(path, jobName);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -53,6 +66,30 @@ internal static class ParallelRuns
             log?.Invoke($"could not publish this run in {Folder}: {ex.Message}");
         }
         return new Registration(path, info);
+    }
+
+    private static (string Path, string Command, bool NoTray, string? ExePath)? s_info;
+    private static readonly object s_infoLock = new(); // an update never recreates the .info after the withdrawal
+
+    private static string InfoText(string audio)
+    {
+        var (_, command, noTray, exe) = s_info!.Value;
+        var lines = new List<string> { command };
+        if (noTray) lines.Add("no-tray");
+        if (!string.IsNullOrEmpty(exe)) lines.Add($"path={exe}");
+        lines.Add($"audio={audio}");
+        return string.Join('\n', lines);
+    }
+
+    /// <summary>Publishes this run's live audio state ("muted" / "unmuted") for the tray flyout. Never throws.</summary>
+    public static void UpdateAudio(string audio, Action<string>? log)
+    {
+        lock (s_infoLock)
+        {
+            if (s_info is not { } i || !File.Exists(i.Path)) return;
+            try { WriteAtomic(i.Path, InfoText(audio)); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { log?.Invoke($"could not update {i.Path}: {ex.Message}"); }
+        }
     }
 
     /// <summary>Runs whose ghostrun is still alive, oldest first; entries of runs that are gone are deleted.</summary>
@@ -65,7 +102,9 @@ internal static class ParallelRuns
             string[] lines;
             try { lines = File.ReadAllLines(Path.ChangeExtension(file, ".info")); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { lines = []; } // ghostrun 0.3.x
-            runs.Add(new RunInfo(owner, start, lines.Length > 0 ? lines[0].Trim() : "", lines.Skip(1).Any(l => l.Trim() == "no-tray")));
+            var extra = lines.Skip(1).Select(l => l.Trim()).ToList();
+            string Value(string key) => extra.FirstOrDefault(l => l.StartsWith(key + "=", StringComparison.Ordinal))?[(key.Length + 1)..] ?? "";
+            runs.Add(new RunInfo(owner, start, lines.Length > 0 ? lines[0].Trim() : "", extra.Contains("no-tray"), Value("path"), Value("audio")));
         }
         runs.Sort((a, b) => a.StartTicks.CompareTo(b.StartTicks));
         return runs;
@@ -156,8 +195,12 @@ internal static class ParallelRuns
     {
         public void Dispose()
         {
-            TryDelete(path); // first: a run without a .job is no longer listed
-            TryDelete(info);
+            lock (s_infoLock)
+            {
+                s_info = null;
+                TryDelete(path); // first: a run without a .job is no longer listed
+                TryDelete(info);
+            }
         }
     }
 }

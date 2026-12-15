@@ -17,15 +17,15 @@ namespace GhostRun;
 ///    been active for <see cref="Grace"/> it removes the icon (NIM_DELETE) and exits. Before it exits it releases the
 ///    mutex and looks once more: a run that published itself meanwhile, and saw the mutex still held, is then picked
 ///    up (the helper takes the mutex back) or has started a new helper (the helper exits);
-///  * the menu has no destructive item at its top level: each run is a submenu whose last item is "Stop &lt;exe&gt;", and
-///    "Stop all" (only with 2+ runs) is a submenu too, so a stray click near the icon can at most open a submenu. A
-///    click on the icon while the menu is open only closes it, and the click (or double-click) that closed it never
-///    reopens it (<see cref="ReopenGuard"/>);
+///  * a click on the icon opens the flyout (<see cref="TrayFlyout"/>): one row per run with its icon, name, live elapsed
+///    time, a Mute / Unmute toggle and a Stop button, and "Stop all" with 2+ runs. A click on the icon while it is open
+///    only closes it, and the click (or double-click) that closed it never reopens it (<see cref="ReopenGuard"/>);
 ///  * Stop / Stop all set the run's named stop event (<see cref="ParallelRuns.StopEventName"/>). The run then ends its
 ///    job and cleans up exactly as on a timeout (exit code 130). Only a run whose ghostrun has not exited
 ///    <see cref="UnresponsiveAfter"/> after that is terminated, and its watchdog or the next run repairs the leftovers.
+///    Mute / Unmute set the run's mute or unmute event: the run itself changes its audio (the helper never calls WASAPI).
 ///
-/// The helper is pure Win32 (Shell_NotifyIconW, a hidden window, a popup menu), never part of a run, and a failure
+/// The helper is pure Win32 (Shell_NotifyIconW, a hidden window, a GDI-painted popup), never part of a run, and a failure
 /// here never affects a run: <see cref="EnsureRunning"/> swallows every error. Diagnostics: %USERPROFILE%\.ghostrun\tray.log.
 /// The mutex name is derived from the registry folder, so a GHOSTRUN_HOME of its own (tests) gets a helper of its own.
 /// </summary>
@@ -38,7 +38,6 @@ internal static unsafe class TrayIcon
     private static readonly TimeSpan StartupWait = TimeSpan.FromSeconds(5);
     private const uint CallbackMessage = WM_APP + 1;
     private const uint TimerId = 1, PollMs = 250;
-    private const nuint CmdStopAll = 1, CmdFirstRun = 100;
 
     public static string MutexName { get; } = $@"Local\GhostRunTray.{FolderHash()}";
     private static readonly string LogPath = Path.Combine(JournalStore.Folder, "tray.log");
@@ -95,7 +94,6 @@ internal static unsafe class TrayIcon
     private static bool s_iconAdded;
     private static nint s_icon;
     private static (int W, int H, bool Light) s_iconKey;
-    private static bool s_menuOpen;
     private static long s_menuClosedAt;
     private static string s_tip = "";
     private static List<ParallelRuns.RunInfo> s_runs = [];
@@ -117,6 +115,7 @@ internal static unsafe class TrayIcon
             SetProcessDpiAwarenessContext(-4); // per-monitor v2: crisp icon and menu
             s_taskbarCreated = RegisterWindowMessage("TaskbarCreated");
             s_hwnd = CreateHiddenWindow();
+            TrayFlyout.Closed = () => s_menuClosedAt = Stopwatch.GetTimestamp();
             EnsureGlyph();
             s_lastActive = Stopwatch.GetTimestamp();
             Refresh();
@@ -252,7 +251,7 @@ internal static unsafe class TrayIcon
         TimeSpan idle = Stopwatch.GetElapsedTime(s_lastActive);
         if (!s_sawRun && Stopwatch.GetElapsedTime(s_startedAt) < StartupWait) return;
         if (s_sawRun && idle < Grace) { UpdateIcon(); return; }
-        if (s_menuOpen) return; // never tear the window down under an open menu: exit once it has closed
+        if (TrayFlyout.IsOpen) return; // never tear the window down under an open flyout: exit once it has closed
 
         RemoveIcon();
         ReleaseMutex();
@@ -266,6 +265,9 @@ internal static unsafe class TrayIcon
         Log("no active run: icon removed");
         DestroyWindow(s_hwnd);
     }
+
+    /// <summary>The runs the icon lists, as of the last poll (every 250 ms).</summary>
+    internal static IReadOnlyList<ParallelRuns.RunInfo> Runs => s_runs;
 
     /// <summary>Active runs that did not opt out of the tray (--no-tray, GHOSTRUN_NO_TRAY=1).</summary>
     private static List<ParallelRuns.RunInfo> TrayRuns() => ParallelRuns.Active().Where(r => !r.NoTray).ToList();
@@ -318,110 +320,29 @@ internal static unsafe class TrayIcon
 
     private static NOTIFYICONDATAW NewData() => new() { cbSize = (uint)sizeof(NOTIFYICONDATAW), hWnd = s_hwnd, uID = 1 };
 
-    /// <summary>How long after the menu closed a click on the icon still counts as the click (or the second click of a
-    /// double-click) that closed it, and is ignored: Explorer reports the button-up of a click that dismissed the menu.</summary>
+    /// <summary>How long after the flyout closed a click on the icon still counts as the click (or the second click of a
+    /// double-click) that closed it, and is ignored: clicking the icon deactivates the flyout before Explorer reports it.</summary>
     private static TimeSpan ReopenGuard => TimeSpan.FromMilliseconds(Math.Clamp(GetDoubleClickTime(), 250u, 900u));
 
     private static void OnIconActivated(uint ev, int x, int y)
     {
-        if (s_menuOpen)
+        if (TrayFlyout.IsOpen)
         {
-            // Re-entered from the menu's own modal loop: a click on the icon while the menu is open only closes it.
-            EndMenu();
+            TrayFlyout.Close("tray icon clicked"); // a click on the icon while the flyout is open only closes it
             return;
         }
         if (s_menuClosedAt != 0 && Stopwatch.GetElapsedTime(s_menuClosedAt) < ReopenGuard)
         {
-            Log($"icon event 0x{ev:X} right after the menu closed: ignored");
+            Log($"icon event 0x{ev:X} right after the flyout closed: ignored");
             return;
         }
-        ShowMenu(x, y);
+        TrayFlyout.Show(s_hwnd, x, y);
     }
 
-    private const uint MenuFlags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_VERTICAL;
-
-    /// <summary>
-    /// The menu. Its top level only informs and opens submenus: a header, one submenu per run, and "Stop all" as a
-    /// submenu when 2+ runs are active. The commands that stop something are one level down.
-    /// </summary>
-    private static void ShowMenu(int x, int y)
-    {
-        var runs = TrayRuns();
-        nint menu = CreatePopupMenu(); // DestroyMenu(menu) also destroys the submenus appended to it
-        if (menu == 0) return;
-        try
-        {
-            AppendMenu(menu, MF_STRING | MF_GRAYED, 0, runs.Count == 0 ? "GhostRun — no active runs" : $"GhostRun — {runs.Count} running");
-            if (runs.Count > 0) AppendMenu(menu, MF_SEPARATOR, 0, null);
-            for (int i = 0; i < runs.Count; i++)
-            {
-                var r = runs[i];
-                string name = MenuText(r.Command.Length > 0 ? r.Command : $"ghostrun pid {r.OwnerPid}");
-                string elapsed = Elapsed(DateTime.UtcNow - r.StartedUtc);
-                bool stopping = s_stopRequested.ContainsKey((r.OwnerPid, r.StartTicks));
-                nint sub = CreatePopupMenu();
-                if (sub == 0) continue;
-                AppendMenu(sub, MF_STRING | MF_GRAYED, 0, $"ghostrun PID {r.OwnerPid} · Running {elapsed}");
-                AppendMenu(sub, MF_SEPARATOR, 0, null);
-                AppendMenu(sub, MF_STRING | (stopping ? MF_GRAYED : 0), CmdFirstRun + (nuint)i, stopping ? $"Stopping {name}…" : $"Stop {name}");
-                AppendMenu(menu, MF_POPUP, (nuint)sub, stopping ? $"{name} ({elapsed}) — stopping…" : $"{name} ({elapsed})");
-            }
-            if (runs.Count >= 2)
-            {
-                nint sub = CreatePopupMenu();
-                if (sub != 0)
-                {
-                    AppendMenu(sub, MF_STRING, CmdStopAll, $"Stop all {runs.Count} runs");
-                    AppendMenu(menu, MF_SEPARATOR, 0, null);
-                    AppendMenu(menu, MF_POPUP, (nuint)sub, "Stop all");
-                }
-            }
-
-            // Open the menu beside the icon, never over it: the icon's rectangle (also inside Windows 11's overflow
-            // flyout) is excluded, so a second click on the icon hits the icon, not a menu item.
-            var id = new NOTIFYICONIDENTIFIER { cbSize = (uint)sizeof(NOTIFYICONIDENTIFIER), hWnd = s_hwnd, uID = 1 };
-            bool haveCursor = GetCursorPos(out POINT cursor);
-            RECT exclude;
-            if (Shell_NotifyIconGetRect(&id, out RECT icon) == 0)
-            {
-                exclude = icon;
-                x = haveCursor && cursor.X >= icon.Left && cursor.X < icon.Right ? cursor.X : icon.Left;
-            }
-            else
-            {
-                if (haveCursor) { x = cursor.X; y = cursor.Y; } // else the anchor point Explorer sent
-                exclude = new RECT { Left = x - 2, Top = y - 2, Right = x + 2, Bottom = y + 2 };
-            }
-            var tpm = new TPMPARAMS { cbSize = (uint)sizeof(TPMPARAMS), rcExclude = exclude };
-
-            SetForegroundWindow(s_hwnd); // required, or the menu does not close when the user clicks elsewhere
-            int cmd;
-            s_menuOpen = true;
-            try { cmd = TrackPopupMenuEx(menu, MenuFlags, x, exclude.Top, s_hwnd, &tpm); }
-            finally
-            {
-                s_menuOpen = false;
-                s_menuClosedAt = Stopwatch.GetTimestamp();
-            }
-            PostMessage(s_hwnd, WM_NULL, 0, 0); // lets the next click outside close a menu reliably (KB135788)
-            if (cmd == (int)CmdStopAll)
-            {
-                Log($"menu: Stop all {runs.Count} runs");
-                foreach (var r in runs) RequestStop(r);
-            }
-            else if (cmd >= (int)CmdFirstRun && cmd - (int)CmdFirstRun < runs.Count) RequestStop(runs[cmd - (int)CmdFirstRun]);
-        }
-        finally
-        {
-            DestroyMenu(menu);
-        }
-    }
-
-    /// <summary>A single '&amp;' in menu text underlines the next letter: show it as written.</summary>
-    private static string MenuText(string text) => text.Replace("&", "&&");
+    internal static bool IsStopping(ParallelRuns.RunInfo run) => s_stopRequested.ContainsKey((run.OwnerPid, run.StartTicks));
 
     /// <summary>Sets the run's stop event; the run then cleans up and exits by itself.</summary>
-    private static void RequestStop(ParallelRuns.RunInfo run)
+    internal static void RequestStop(ParallelRuns.RunInfo run)
     {
         var key = (run.OwnerPid, run.StartTicks);
         if (s_stopRequested.ContainsKey(key)) return;
@@ -435,6 +356,19 @@ internal static unsafe class TrayIcon
         {
             Log($"pid {run.OwnerPid} has no stop event (older ghostrun?): left running");
         }
+    }
+
+    /// <summary>Sets the run's mute or unmute event; the run changes its own audio and publishes the new state.</summary>
+    internal static bool RequestAudio(ParallelRuns.RunInfo run, bool mute)
+    {
+        if (!EventWaitHandle.TryOpenExisting(mute ? run.MuteEvent : run.UnmuteEvent, out EventWaitHandle? ev))
+        {
+            Log($"pid {run.OwnerPid} has no {(mute ? "mute" : "unmute")} event (older ghostrun?)");
+            return false;
+        }
+        using (ev) ev.Set();
+        Log($"{(mute ? "mute" : "unmute")} requested for pid {run.OwnerPid} ({run.Command})");
+        return true;
     }
 
     /// <summary>A run asked to stop that is still there long after any cleanup would have finished is hung: end it.</summary>
@@ -489,6 +423,8 @@ internal static unsafe class TrayIcon
     /// True when the taskbar is light (Settings &gt; Personalization &gt; Colors &gt; "Choose your default Windows mode").
     /// No value: dark, Windows' default. GHOSTRUN_TRAY_THEME=light|dark overrides it (tests).
     /// </summary>
+    internal static bool SystemIsLight() => TaskbarIsLight();
+
     private static bool TaskbarIsLight()
     {
         switch (Environment.GetEnvironmentVariable("GHOSTRUN_TRAY_THEME"))
@@ -532,7 +468,7 @@ internal static unsafe class TrayIcon
         }
     }
 
-    private static void Log(string message)
+    internal static void Log(string message)
     {
         try
         {

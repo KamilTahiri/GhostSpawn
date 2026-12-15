@@ -2,6 +2,9 @@
 // number of seconds given as the first argument (default 6). Nothing is audible, but the process shows up in the
 // volume mixer like any app playing sound. Compiled by the test (Add-Type -OutputType ConsoleApplication) and copied
 // to a unique file name per test section, because Windows remembers the mute per executable path.
+//   SilencePlayer [seconds] [--delay <ms>] [--child]
+//   --delay: open the audio session only after <ms> (an app that starts making sound minutes in, like a playtest)
+//   --child: play nothing itself, start a copy of itself that plays (audio from a child process), and wait for it
 using System;
 using System.IO;
 using System.Media;
@@ -12,7 +15,26 @@ public static class SilencePlayer
 {
     public static int Main(string[] args)
     {
-        int seconds = args.Length > 0 ? int.Parse(args[0]) : 6;
+        int seconds = args.Length > 0 && !args[0].StartsWith("--") ? int.Parse(args[0]) : 6;
+        int delayMs = 0;
+        bool child = false;
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (args[i] == "--delay" && i + 1 < args.Length) delayMs = int.Parse(args[++i]);
+            else if (args[i] == "--child") child = true;
+        }
+        if (child)
+        {
+            string self = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+            var psi = new System.Diagnostics.ProcessStartInfo(self, seconds + (delayMs > 0 ? " --delay " + delayMs : "")) { UseShellExecute = false };
+            using (var p = System.Diagnostics.Process.Start(psi))
+            {
+                Console.WriteLine("started child pid " + p.Id);
+                p.WaitForExit();
+                return p.ExitCode;
+            }
+        }
+        if (delayMs > 0) Thread.Sleep(delayMs);
         const int rate = 44100, samples = rate; // 1 s, 16-bit mono
         var wav = new MemoryStream();
         var w = new BinaryWriter(wav);

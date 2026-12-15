@@ -39,9 +39,11 @@ function Remove-Apps {
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     for ($i = 0; $i -lt 20 -and (Test-Path $appDir); $i++) { Remove-Item $appDir -Recurse -Force -ErrorAction SilentlyContinue; if (Test-Path $appDir) { Start-Sleep -Milliseconds 250 } }
 }
-function Start-Ghost([string[]]$ghostArgs, [string]$errFile) {
-    $all = $ghostArgs + @('--', "`"$App`"", '20')
-    Start-Process $Exe -ArgumentList $all -NoNewWindow -PassThru -RedirectStandardError $errFile -RedirectStandardOutput "$errFile.out"
+function Start-Ghost([string[]]$ghostArgs, [string]$errFile, [string[]]$appArgs = @('20')) {
+    $all = $ghostArgs + @('--', "`"$App`"") + $appArgs
+    $p = Start-Process $Exe -ArgumentList $all -NoNewWindow -PassThru -RedirectStandardError $errFile -RedirectStandardOutput "$errFile.out"
+    $null = $p.Handle   # cache the handle so ExitCode is available after the exit
+    $p
 }
 function ChildPid([string]$errFile) {
     for ($i = 0; $i -lt 50; $i++) {
@@ -103,6 +105,80 @@ $g = Start-Ghost @('-v', '-t', '10', '--allow-audio') "$tmp\2.txt"; $child = Chi
 $m = Wait-Session $child
 Check ($m.Count -gt 0 -and -not ($m -contains $true)) "--allow-audio: session of pid $child is not muted ($($m -join ','))"
 $g.WaitForExit()
+
+# --- 2b. live Mute / Unmute (what the tray flyout's toggle does: it sets the run's named events) -------------------
+$runsDir = Join-Path $env:USERPROFILE '.ghostrun\runs'
+function RunEntry($proc) { for ($i = 0; $i -lt 50; $i++) { $e = Get-ChildItem $runsDir -Filter "$($proc.Id).*.job" -ErrorAction SilentlyContinue | Select-Object -First 1; if ($e) { return $e }; Start-Sleep -Milliseconds 100 } }
+function Signal($proc, [string]$kind) {
+    $e = RunEntry $proc; $h = $null
+    if ($e -and [Threading.EventWaitHandle]::TryOpenExisting("Local\GhostRun.$kind.$($proc.Id).$($e.BaseName.Split('.')[1])", [ref]$h)) { $null = $h.Set(); $h.Dispose(); return $true }
+    return $false
+}
+function InfoAudio($proc) { $e = RunEntry $proc; if ($e) { "$(@(Get-Content ([IO.Path]::ChangeExtension($e.FullName, '.info')) -ErrorAction SilentlyContinue) | Where-Object { $_ -match '^audio=' })" -replace '^audio=' } }
+function Wait-State([uint32]$procId, [bool]$muted) {
+    for ($i = 0; $i -lt 60; $i++) { $m = MuteOf $procId; if ($m.Count -and -not ($m -contains (-not $muted))) { return $m }; Start-Sleep -Milliseconds 50 }
+    return MuteOf $procId
+}
+function AppInJournal { $j = Join-Path $env:USERPROFILE '.ghostrun\audio-journal.json'; (Test-Path $j) -and ((Get-Content $j -Raw) -match $AppRx) }
+
+New-App 'toggle'
+$g = Start-Ghost @('-v', '-t', '30') "$tmp\t1.txt" @('30'); $child = ChildPid "$tmp\t1.txt"
+$m = Wait-Muted $child
+Check ($m.Count -gt 0 -and -not ($m -contains $false)) "toggle: starts muted ($($m -join ',')), .info says '$(InfoAudio $g)'"
+$ok = Signal $g 'Unmute'; $m = Wait-State $child $false
+Check ($ok -and $m.Count -gt 0 -and -not ($m -contains $true)) "toggle: the Unmute event unmutes the running session ($($m -join ','))"
+Start-Sleep -Milliseconds 300
+Check ((InfoAudio $g) -eq 'unmuted') "toggle: the run publishes audio=unmuted for the flyout ('$(InfoAudio $g)')"
+$ok = Signal $g 'Mute'; $m = Wait-State $child $true
+Check ($ok -and $m.Count -gt 0 -and -not ($m -contains $false)) "toggle: the Mute event mutes it again ($($m -join ','))"
+Start-Sleep -Milliseconds 300
+Check ((InfoAudio $g) -eq 'muted') "toggle: the run publishes audio=muted again ('$(InfoAudio $g)')"
+$null = Signal $g 'Unmute'; $null = Wait-State $child $false; $null = Signal $g 'Mute'; $null = Wait-State $child $true   # toggled 4 times in all
+$null = Signal $g 'Stop'; $g.WaitForExit()
+Check ($g.ExitCode -eq 130) "toggle: the run stops with 130 (got $($g.ExitCode))"
+Check (-not (AppInJournal)) "toggle: no journal entry left for the app after toggling"
+$after = Normal-Run-Muted
+Check ($after.Count -gt 0 -and -not ($after -contains $true)) "toggle: next normal copy of the app is NOT muted ($($after -join ','))"
+
+New-App 'toggle-allow'
+$g = Start-Ghost @('-v', '-t', '30', '-a') "$tmp\t2.txt" @('30'); $child = ChildPid "$tmp\t2.txt"
+$m = Wait-Session $child; Start-Sleep -Milliseconds 300; $m = MuteOf $child
+Check ($m.Count -gt 0 -and -not ($m -contains $true) -and (InfoAudio $g) -eq 'unmuted') "toggle -a: starts unmuted, .info audio=$(InfoAudio $g) ($($m -join ','))"
+$ok = Signal $g 'Mute'; $m = Wait-State $child $true
+Check ($ok -and $m.Count -gt 0 -and -not ($m -contains $false)) "toggle -a: the Mute event mutes a run started with --allow-audio ($($m -join ','))"
+Start-Sleep -Milliseconds 300
+Check (AppInJournal) "toggle -a: that mute is journaled (so a kill still gets it restored)"
+$null = Signal $g 'Stop'; $g.WaitForExit()
+Check (-not (AppInJournal)) "toggle -a: journal clean after the run"
+$after = Normal-Run-Muted
+Check ($after.Count -gt 0 -and -not ($after -contains $true)) "toggle -a: next normal copy of the app is NOT muted ($($after -join ','))"
+$tlog = @(Get-Content "$tmp\t1.txt", "$tmp\t2.txt")
+$toggles = @($tlog | Where-Object { $_ -match '^ghostrun: audio (un)?muted from the tray icon' }).Count
+Check ($toggles -eq 5) "toggle: stderr reports each of the 5 toggles ($toggles)"
+
+# --- 2c. a session opened long after the start (a playtest minutes in) is muted by the notification ----------------
+New-App 'delayed'
+$g = Start-Ghost @('-v', '-t', '14') "$tmp\d.txt" @('6', '--delay', '5000'); $child = ChildPid "$tmp\d.txt"
+Start-Sleep -Milliseconds 3500
+Check ((MuteOf $child).Count -eq 0) "delayed: no session yet 3.5 s after the start"
+$m = Wait-Muted $child
+Check ($m.Count -gt 0 -and -not ($m -contains $false)) "delayed: the session opened ~5 s in is muted ($($m -join ','))"
+$g.WaitForExit()
+$dl = Select-String -Path "$tmp\d.txt" -Pattern "muted session of pid $child .* via notification at \+(\d+) ms" | Select-Object -First 1
+$at = if ($dl) { [int]$dl.Matches[0].Groups[1].Value } else { -1 }
+Check ($at -ge 4000) "delayed: caught by the OnSessionCreated notification at +$at ms"
+
+# --- 2d. audio from a child process of the wrapped command ----------------------------------------------------------
+New-App 'child'
+$g = Start-Ghost @('-v', '-t', '12') "$tmp\c.txt" @('8', '--child'); $parent = ChildPid "$tmp\c.txt"
+$grand = $null
+for ($i = 0; $i -lt 50 -and -not $grand; $i++) { $l = Select-String -Path "$tmp\c.txt.out" -Pattern 'started child pid (\d+)' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($l) { $grand = [uint32]$l.Matches[0].Groups[1].Value } else { Start-Sleep -Milliseconds 100 } }
+$m = if ($grand) { Wait-Muted $grand } else { @() }
+Check ($grand -and $m.Count -gt 0 -and -not ($m -contains $false)) "child: the session of child pid $grand (started by pid $parent) is muted ($($m -join ','))"
+$g.WaitForExit()
+Check (-not (AppInJournal)) "child: journal clean after the run"
+$after = Normal-Run-Muted
+Check ($after.Count -gt 0 -and -not ($after -contains $true)) "child: next normal copy of the app is NOT muted ($($after -join ','))"
 
 # --- 3. ghostrun hard-killed while muted ----------------------------------------------------------------
 $journal = Join-Path $env:USERPROFILE '.ghostrun\audio-journal.json'

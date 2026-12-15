@@ -127,6 +127,27 @@ internal partial interface IAudioSessionNotification
     [PreserveSig] int OnSessionCreated(nint newSession);
 }
 
+[StructLayout(LayoutKind.Sequential)]
+internal struct PROPERTYKEY
+{
+    public Guid fmtid;
+    public uint pid;
+}
+
+/// <summary>
+/// Callback the device enumerator invokes when an endpoint is added, removed, enabled/disabled/unplugged or becomes the
+/// default for a role. Implemented by ghostrun (see AudioMuter.DeviceSink). The id strings are borrowed.
+/// </summary>
+[GeneratedComInterface, Guid("7991EEC9-7E89-4D85-8390-6C703CEC60C0")]
+internal partial interface IMMNotificationClient
+{
+    [PreserveSig] int OnDeviceStateChanged(nint deviceId, uint newState);
+    [PreserveSig] int OnDeviceAdded(nint deviceId);
+    [PreserveSig] int OnDeviceRemoved(nint deviceId);
+    [PreserveSig] int OnDefaultDeviceChanged(int flow, int role, nint defaultDeviceId);
+    [PreserveSig] int OnPropertyValueChanged(nint deviceId, PROPERTYKEY key);
+}
+
 [GeneratedComInterface, Guid("87CE5498-68D6-44E5-9215-6DA47EF883D8")]
 internal partial interface ISimpleAudioVolume
 {

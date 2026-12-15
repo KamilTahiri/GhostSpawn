@@ -41,6 +41,9 @@ internal sealed unsafe class GhostRunner
     private bool _wpfSoftware;
     private IDisposable? _registration;
     private EventWaitHandle? _stop; // set by the tray icon's Stop (see TrayIcon)
+    private EventWaitHandle? _muteRequest, _unmuteRequest; // set by the tray icon's Mute / Unmute toggle
+    private readonly ManualResetEvent _controlDone = new(false);
+    private Thread? _control;
     private InstanceCheck? _instance;
     private long _resumedAt;
     private int? _mainExitCode;          // set once the main process has exited
@@ -84,9 +87,12 @@ internal sealed unsafe class GhostRunner
             // The stop event exists before the run is published, so the tray never lists a run it cannot stop.
             _stop = new EventWaitHandle(false, EventResetMode.ManualReset,
                 ParallelRuns.StopEventName(Environment.ProcessId, ParallelRuns.OwnStartTicks));
+            _muteRequest = new EventWaitHandle(false, EventResetMode.AutoReset, ParallelRuns.MuteEventName(Environment.ProcessId, ParallelRuns.OwnStartTicks));
+            _unmuteRequest = new EventWaitHandle(false, EventResetMode.AutoReset, ParallelRuns.UnmuteEventName(Environment.ProcessId, ParallelRuns.OwnStartTicks));
             // Before the command starts: parallel runs must recognise its processes as another run's, not the user's.
             bool tray = !_options.NoTray && !TrayIcon.DisabledByEnvironment;
-            _registration = ParallelRuns.Register(_jobName, Path.GetFileName(_options.Command[0]), noTray: !tray, _options.Verbose ? Log : null);
+            _registration = ParallelRuns.Register(_jobName, Path.GetFileName(_options.Command[0]), noTray: !tray, _options.Verbose ? Log : null,
+                exePath: app, audio: _options.AllowAudio ? "unmuted" : "muted");
             if (tray) TrayIcon.EnsureRunning(_options.Verbose ? Log : null);
             if (_wpfSoftware) StartWatchdog("WPF render switch");
 
@@ -103,13 +109,15 @@ internal sealed unsafe class GhostRunner
             Log($"AssignProcessToJobObject(pid {_process.ProcessId}) ok");
             // In the job and still suspended: its own PID can't be mistaken for a copy outside, nothing has run yet.
             _instance = InstanceCheck.Start(_process.ProcessHandle, _process.ProcessId, _desktop, _job, _options.Verbose ? Log : null);
-            if (!_options.AllowAudio)
-            {
-                // Started before the process runs, so its first audio session is caught within one poll.
-                _audio = new AudioMuter(_job, _options.Verbose ? Log : null, onJournaled: () => StartWatchdog("muted audio"));
-                _audio.Start();
-                Log("audio: muting sessions of processes in the job (--allow-audio to disable)");
-            }
+            // Started before the process runs, so its first audio session is caught within one poll. With --allow-audio
+            // it only tracks the job's sessions, so that the tray icon's Mute can still silence the run later.
+            _audio = new AudioMuter(_job, _options.Verbose ? Log : null, onJournaled: () => StartWatchdog("muted audio"), startMuted: !_options.AllowAudio);
+            _audio.MutingChanged = OnMutingChanged;
+            _audio.Start();
+            StartAudioControl();
+            Log(_options.AllowAudio
+                ? "audio: --allow-audio: the job's sessions are not muted (the tray icon can mute them)"
+                : "audio: muting sessions of processes in the job (--allow-audio to disable)");
             _process.Resume();
             _resumedAt = Stopwatch.GetTimestamp();
             Log("ResumeThread ok");
@@ -256,6 +264,25 @@ internal sealed unsafe class GhostRunner
         return exitCode;
     }
 
+    /// <summary>Turns the tray icon's Mute / Unmute events into requests to the audio muter, until the cleanup starts.</summary>
+    private void StartAudioControl()
+    {
+        _control = new Thread(() =>
+        {
+            WaitHandle[] waits = [_controlDone, _muteRequest!, _unmuteRequest!];
+            int which;
+            while ((which = WaitHandle.WaitAny(waits)) != 0)
+                _audio?.RequestMuting(which == 1);
+        }) { IsBackground = true, Name = "ghostrun-audio-control" };
+        _control.Start();
+    }
+
+    private void OnMutingChanged(bool muted)
+    {
+        ParallelRuns.UpdateAudio(muted ? "muted" : "unmuted", _options.Verbose ? Log : null);
+        Console.Error.WriteLine(muted ? "ghostrun: audio muted from the tray icon" : "ghostrun: audio unmuted from the tray icon");
+    }
+
     private int Stopped()
     {
         Console.Error.WriteLine("ghostrun: stop requested from the tray icon; ending the command");
@@ -269,6 +296,7 @@ internal sealed unsafe class GhostRunner
         {
             if (_cleanedUp) return;
             _cleanedUp = true;
+            _controlDone.Set(); // no more toggles: the restore below is the last word on the audio
             try
             {
                 if (_job is not null && !_job.IsClosed)
@@ -299,6 +327,9 @@ internal sealed unsafe class GhostRunner
                 _process?.Dispose();
                 _registration?.Dispose();
                 _stop?.Dispose();
+                _control?.Join(1000);
+                _muteRequest?.Dispose();
+                _unmuteRequest?.Dispose();
                 ReleaseWpf(); // after the kill, and also when the run failed before the job existed
 
                 if (_desktop is not null)

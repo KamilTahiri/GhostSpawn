@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace GhostRun.Native;
 
-/// <summary>user32/shell32/gdi32 imports for the notification-area icon (<see cref="TrayIcon"/>). No UI framework.</summary>
+/// <summary>user32/shell32/gdi32 imports for the notification-area icon (<see cref="TrayIcon"/>) and its flyout. No UI framework.</summary>
 internal static unsafe partial class Win32Tray
 {
     public const uint WM_DESTROY = 0x0002, WM_CLOSE = 0x0010, WM_QUERYENDSESSION = 0x0011, WM_ENDSESSION = 0x0016;
@@ -13,10 +13,6 @@ internal static unsafe partial class Win32Tray
     public const uint NIM_ADD = 0, NIM_MODIFY = 1, NIM_DELETE = 2, NIM_SETVERSION = 4;
     public const uint NIF_MESSAGE = 0x1, NIF_ICON = 0x2, NIF_TIP = 0x4, NIF_SHOWTIP = 0x80;
     public const uint NOTIFYICON_VERSION_4 = 4;
-
-    public const uint MF_STRING = 0x0, MF_GRAYED = 0x1, MF_DISABLED = 0x2, MF_POPUP = 0x10, MF_SEPARATOR = 0x800;
-    public const uint TPM_LEFTALIGN = 0x0, TPM_RIGHTBUTTON = 0x2, TPM_BOTTOMALIGN = 0x20, TPM_VERTICAL = 0x40,
-        TPM_NONOTIFY = 0x80, TPM_RETURNCMD = 0x100;
 
     public const int SM_CXSMICON = 49, SM_CYSMICON = 50;
     public const int UOI_FLAGS = 1;
@@ -39,9 +35,6 @@ internal static unsafe partial class Win32Tray
 
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left, Top, Right, Bottom; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct TPMPARAMS { public uint cbSize; public RECT rcExclude; }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct NOTIFYICONIDENTIFIER { public uint cbSize; public nint hWnd; public uint uID; public Guid guidItem; }
@@ -137,20 +130,6 @@ internal static unsafe partial class Win32Tray
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool Shell_NotifyIcon(uint message, NOTIFYICONDATAW* data);
 
-    [LibraryImport("user32.dll", SetLastError = true)]
-    public static partial nint CreatePopupMenu();
-
-    [LibraryImport("user32.dll", EntryPoint = "AppendMenuW", StringMarshalling = StringMarshalling.Utf16)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static partial bool AppendMenu(nint menu, uint flags, nuint id, string? text);
-
-    [LibraryImport("user32.dll")]
-    public static partial int TrackPopupMenuEx(nint menu, uint flags, int x, int y, nint hwnd, TPMPARAMS* tpm);
-
-    [LibraryImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static partial bool EndMenu();
-
     [LibraryImport("user32.dll")]
     public static partial uint GetDoubleClickTime();
 
@@ -160,18 +139,11 @@ internal static unsafe partial class Win32Tray
 
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static partial bool DestroyMenu(nint menu);
-
-    [LibraryImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool SetForegroundWindow(nint hwnd);
 
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool GetCursorPos(out POINT pt);
-
-    [LibraryImport("user32.dll")]
-    public static partial int GetSystemMetrics(int index);
 
     [LibraryImport("user32.dll")]
     public static partial int GetSystemMetricsForDpi(int index, uint dpi);
