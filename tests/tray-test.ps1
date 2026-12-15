@@ -6,6 +6,11 @@
 #     no watchdog left.
 #  4. --no-tray and GHOSTRUN_NO_TRAY=1 start no helper.
 #  5. A helper that cannot start (bad desktop) neither fails nor delays the run.
+#  6. The menu (hidden desktop only; tests\fixtures\TrayMenuProbe.cs posts the helper the events Explorer sends and
+#     reads its real popup menu): a grayed header, one submenu per run, no command at the top level, "Stop all" only
+#     as a separated submenu with 2+ runs; a click on the icon while the menu is open closes it, and neither the
+#     button-up of that click nor a double-click reopens it; Esc dismisses it; "Stop <exe>" in a run's submenu stops
+#     exactly that run (130) while the other keeps running.
 # Isolation: GHOSTRUN_HOME is a temp folder, so this test has its own registry, journals and tray mutex, and never
 # meets a helper of the user's own runs. By default every helper starts on a hidden desktop that this test holds
 # (GHOSTRUN_TRAY_DESKTOP), where Windows has no notification area: no icon ever reaches your taskbar. -Visible runs
@@ -31,6 +36,10 @@ $probe = Join-Path $work "TrayProbe_$([guid]::NewGuid().ToString('N')).exe"
 Add-Type -Path "$PSScriptRoot\fixtures\InstanceProbe.cs" -OutputAssembly $probe -OutputType ConsoleApplication -ReferencedAssemblies System.Windows.Forms
 $player = Join-Path $work "TrayStop_$([guid]::NewGuid().ToString('N')).exe"
 Add-Type -Path "$PSScriptRoot\fixtures\SilencePlayer.cs" -OutputAssembly $player -OutputType ConsoleApplication
+$probeB = Join-Path $work "TrayProbeB_$([guid]::NewGuid().ToString('N')).exe"
+Copy-Item $probe $probeB
+$menuProbe = Join-Path $work "TrayMenuProbe_$PID.exe"
+Add-Type -Path "$PSScriptRoot\fixtures\TrayMenuProbe.cs" -OutputAssembly $menuProbe -OutputType ConsoleApplication
 
 function TrayPids { @(Get-CimInstance Win32_Process -Filter "Name='ghostrun.exe'" | Where-Object { $_.CommandLine -match '--tray"?\s*$' } | ForEach-Object { [int]$_.ProcessId }) }
 $userTrays = TrayPids   # a helper of the user's own runs (other registry): never counted
@@ -141,6 +150,48 @@ try {
     Check ($r.Proc.ExitCode -eq 0 -and $ms -lt 5000) "bad tray desktop: the run still exits 0, in $ms ms"
     Check (@($note | Where-Object { $_ -match 'tray: (could not start the helper|helper pid \d+ started)' }).Count -eq 1) "bad tray desktop: the attempt is only logged under -v"
     $null = Wait-Until { (OurTrays).Count -eq 0 } 8000
+
+    # --- 6. the menu -------------------------------------------------------------------------------------------------
+    if ($Visible) { "SKIP menu: it would open on your screen (run without -Visible)" }
+    else {
+        function Probe-Menu([string]$scenario, [string]$exeName) {
+            $m = Start-Ghost @('--no-tray', '-d', $desk, '-t', '60') @("`"$menuProbe`"", $scenario, $exeName)
+            $m.Proc.WaitForExit()
+            foreach ($line in @(Get-Content "$($m.Err).out" -Encoding UTF8)) {
+                if ($line -match '^CHECK (\d) (.*)$') { Check ($Matches[1] -eq '1') "menu ($scenario): $($Matches[2])" }
+                elseif ($line -match '^MENU (.*)$') { "  | $($Matches[1])" }
+            }
+            Check ($m.Proc.ExitCode -eq 0) "menu ($scenario): the probe finished (exit $($m.Proc.ExitCode))"
+        }
+        function Stop-Run($run) {
+            $e = Get-ChildItem (Join-Path $home_ 'runs') -Filter "$($run.Proc.Id).*.job" | Select-Object -First 1
+            $h = $null
+            if ($e -and [Threading.EventWaitHandle]::TryOpenExisting("Local\GhostRun.Stop.$($run.Proc.Id).$($e.BaseName.Split('.')[1])", [ref]$h)) { $null = $h.Set(); $h.Dispose() }
+        }
+        $logBefore = (LogLines).Count
+        function NewLog { @(LogLines | Select-Object -Skip $logBefore) }
+        $leafA = Split-Path $probe -Leaf; $leafB = Split-Path $probeB -Leaf
+        $ra = Start-Ghost @('-t', '90') @("`"$probe`"", 'sleep', '80')
+        $rb = Start-Ghost @('-t', '90') @("`"$probeB`"", 'sleep', '80')
+        $two = Wait-Until { @(NewLog | Where-Object { $_ -match '\] 2 active run\(s\)' }).Count -gt 0 } 10000
+        Check $two "menu: the helper lists both runs"
+        Probe-Menu 'two' $leafB
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $bExited = $rb.Proc.WaitForExit(20000)
+        Check ($bExited -and $rb.Proc.ExitCode -eq 130) "menu: 'Stop $leafB' ended that run with 130 after $($sw.ElapsedMilliseconds) ms (got $(if ($bExited) { $rb.Proc.ExitCode } else { 'still running' }))"
+        Check (-not $ra.Proc.HasExited) "menu: the other run ($leafA) keeps running"
+        $stops = @(NewLog | Where-Object { $_ -match 'stop requested for pid' })
+        Check ($stops.Count -eq 1 -and $stops[0] -match [regex]::Escape($leafB)) "menu: exactly one stop was requested, for $leafB ($($stops.Count))"
+        Check (@(NewLog | Where-Object { $_ -match 'right after the menu closed: ignored' }).Count -ge 1) "menu: the helper logged ignoring the clicks right after the menu closed"
+        $one = Wait-Until { @(NewLog | Where-Object { $_ -match '\] 1 active run\(s\)' }).Count -gt 0 } 5000
+        Probe-Menu 'one' $leafA
+        Check (-not $ra.Proc.HasExited) "menu: opening and dismissing the menu stopped nothing"
+        Stop-Run $ra
+        $aExited = $ra.Proc.WaitForExit(20000)
+        Check ($aExited -and $ra.Proc.ExitCode -eq 130) "menu: the remaining run stops through its event (exit $(if ($aExited) { $ra.Proc.ExitCode } else { 'still running' }))"
+        $null = Wait-Until { (OurTrays).Count -eq 0 } 9000
+        Check (@(NewLog | Where-Object { $_ -match 'glyph \d+x\d+ at \d+ dpi for a (light|dark) taskbar' }).Count -ge 1) "menu: the helper drew its glyph at the small-icon size for the taskbar theme"
+    }
 }
 finally {
     if ($holder) { Stop-Process -Id $holder.Proc.Id -Force -ErrorAction SilentlyContinue }

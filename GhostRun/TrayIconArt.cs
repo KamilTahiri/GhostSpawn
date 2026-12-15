@@ -1,65 +1,89 @@
 namespace GhostRun;
 
 /// <summary>
-/// The tray glyph, drawn in code (no resource files): a small ghost, white with a dark outline and dark eyes, so it
-/// reads on both light and dark taskbars. Rendered with 4x4 supersampling at the exact icon size Windows asks for.
+/// The tray glyph, drawn in code (no resource files): a one-colour ghost silhouette with see-through eyes, in the style
+/// of Windows 11's own notification-area icons: white on a dark taskbar, near-black on a light one.
+///
+/// Crispness at 16-48 px: the geometry is laid out in whole pixels of the requested size (body edges, dome radius,
+/// hem line and eye boxes fall on pixel boundaries, mirror-symmetric), so straight edges are fully opaque and only the
+/// curves are anti-aliased, from 8x8 supersampling. Output is straight (non-premultiplied) alpha, as icons expect.
 /// </summary>
 internal static class TrayIconArt
 {
-    private static readonly (double X, double Y)[] Scallops = [(0.29, 0.80), (0.50, 0.80), (0.71, 0.80)];
-    private const double Left = 0.185, Right = 0.815, DomeY = 0.43, DomeR = 0.315, Bottom = 0.80, ScallopR = 0.105;
+    private const int SuperSample = 8;
 
-    /// <summary>Top-down rows of straight-alpha BGRA pixels, <paramref name="size"/> x <paramref name="size"/>.</summary>
-    public static byte[] Render(int size)
+    /// <summary>Top-down rows of straight-alpha BGRA pixels, <paramref name="width"/> x <paramref name="height"/>.</summary>
+    public static byte[] Render(int width, int height, bool lightTaskbar)
     {
-        var px = new byte[size * size * 4];
-        double outline = Math.Max(1.0, size / 16.0) / size; // ~1 px at any size
-        const int ss = 4;
-        for (int y = 0; y < size; y++)
-        for (int x = 0; x < size; x++)
+        var px = new byte[width * height * 4];
+        int s = Math.Min(width, height);
+        if (s < 8) return px;
+        var g = new Geometry(s);
+        int ox = (width - s) / 2, oy = (height - s) / 2;
+        byte ink = lightTaskbar ? (byte)0x1A : (byte)0xFF;
+        const int n = SuperSample * SuperSample;
+        for (int y = 0; y < s; y++)
+        for (int x = 0; x < s; x++)
         {
-            int body = 0, ring = 0, eye = 0;
-            for (int sy = 0; sy < ss; sy++)
-            for (int sx = 0; sx < ss; sx++)
+            int hits = 0;
+            for (int sy = 0; sy < SuperSample; sy++)
+            for (int sx = 0; sx < SuperSample; sx++)
             {
-                double u = (x + (sx + 0.5) / ss) / size, v = (y + (sy + 0.5) / ss) / size;
-                if (Ghost(u, v, 0)) { if (Eye(u, v)) eye++; else body++; }
-                else if (Ghost(u, v, outline)) ring++;
+                double u = x + (sx + 0.5) / SuperSample, v = y + (sy + 0.5) / SuperSample;
+                if (g.Body(u, v) && !g.Eye(u, v)) hits++;
             }
-            const double n = ss * ss;
-            double aBody = body / n, aDark = (ring + eye) / n, a = aBody + aDark;
-            int i = (y * size + x) * 4;
-            if (a <= 0) continue;
-            // Mix of white body (0xF7) and near-black outline/eyes (0x1E), straight alpha.
-            double c = (aBody * 0xF7 + aDark * 0x1E) / a;
-            byte v8 = (byte)Math.Round(c);
-            px[i] = v8; px[i + 1] = v8; px[i + 2] = v8;
-            px[i + 3] = (byte)Math.Round(Math.Min(1, a) * 255);
+            if (hits == 0) continue;
+            int i = ((y + oy) * width + x + ox) * 4;
+            px[i] = ink; px[i + 1] = ink; px[i + 2] = ink;
+            px[i + 3] = (byte)((hits * 255 + n / 2) / n);
         }
         return px;
     }
 
-    /// <summary>Inside the ghost's body, grown by <paramref name="g"/> (normalized units).</summary>
-    private static bool Ghost(double u, double v, double g)
+    /// <summary>The ghost in pixel units of an <c>s</c> x <c>s</c> square.</summary>
+    private readonly struct Geometry
     {
-        double dx = u - 0.5, dy = v - DomeY;
-        if (v <= DomeY && dx * dx + dy * dy <= (DomeR + g) * (DomeR + g)) return true;   // dome
-        if (u >= Left - g && u <= Right + g && v >= DomeY && v <= Bottom + g * 0.5) return true; // body
-        foreach (var (cx, cy) in Scallops)                                                   // wavy hem
-        {
-            double ex = u - cx, ey = v - cy;
-            if (v >= cy && ex * ex + ey * ey <= (ScallopR + g) * (ScallopR + g)) return true;
-        }
-        return false;
-    }
+        private readonly double _left, _right, _cx, _r, _domeY, _hemY, _scallopR, _scallopH;
+        private readonly double _eyeL0, _eyeR0, _eyeY0, _eyeW, _eyeH;
 
-    private static bool Eye(double u, double v)
-    {
-        foreach (double cx in (ReadOnlySpan<double>)[0.40, 0.60])
+        public Geometry(int s)
         {
-            double ex = (u - cx) / 0.055, ey = (v - 0.44) / 0.085;
-            if (ex * ex + ey * ey <= 1) return true;
+            double margin = Math.Round(s * 0.1875, MidpointRounding.AwayFromZero); // 16 px -> 3, 24 -> 5, 32 -> 6
+            _left = margin;
+            _right = s - margin;
+            _cx = s / 2.0;
+            _r = (_right - _left) / 2;
+            double top = Math.Max(1, Math.Round(s * 0.0625, MidpointRounding.AwayFromZero));
+            _domeY = top + _r;
+            _scallopR = (_right - _left) / 6;
+            _scallopH = _scallopR * 1.5; // taller than wide: the notches stay visible at 16 px
+            _hemY = Math.Min(s - _scallopH, Math.Round(s * 0.74, MidpointRounding.AwayFromZero));
+            _eyeW = Math.Max(1, Math.Round(s * 0.09, MidpointRounding.AwayFromZero));
+            _eyeH = Math.Max(2, Math.Round(s * 0.16, MidpointRounding.AwayFromZero));
+            _eyeL0 = Math.Round(_cx - s * 0.125 - _eyeW / 2, MidpointRounding.AwayFromZero);
+            _eyeR0 = s - _eyeL0 - _eyeW; // mirror image
+            _eyeY0 = Math.Round(_domeY - _eyeH * 0.4, MidpointRounding.AwayFromZero);
         }
-        return false;
+
+        /// <summary>Dome on top, straight sides, three scalloped bumps along the hem.</summary>
+        public bool Body(double u, double v)
+        {
+            if (v < _domeY) { double dx = u - _cx, dy = v - _domeY; return dx * dx + dy * dy <= _r * _r; }
+            if (u < _left || u > _right) return false;
+            if (v <= _hemY) return true;
+            double cx = _left + _scallopR * (1 + 2 * Math.Min(2, (int)((u - _left) / (2 * _scallopR))));
+            double ex = (u - cx) / _scallopR, ey = (v - _hemY) / _scallopH;
+            return ex * ex + ey * ey <= 1;
+        }
+
+        /// <summary>Eyes: superellipses (nearly rectangles with soft corners) on whole-pixel boxes, so they stay crisp.</summary>
+        public bool Eye(double u, double v) => InBox(u, v, _eyeL0) || InBox(u, v, _eyeR0);
+
+        private bool InBox(double u, double v, double x0)
+        {
+            double ex = (u - (x0 + _eyeW / 2)) / (_eyeW / 2), ey = (v - (_eyeY0 + _eyeH / 2)) / (_eyeH / 2);
+            double ex2 = ex * ex, ey2 = ey * ey;
+            return ex2 * ex2 + ey2 * ey2 <= 1;
+        }
     }
 }

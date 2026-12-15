@@ -17,6 +17,10 @@ namespace GhostRun;
 ///    been active for <see cref="Grace"/> it removes the icon (NIM_DELETE) and exits. Before it exits it releases the
 ///    mutex and looks once more: a run that published itself meanwhile, and saw the mutex still held, is then picked
 ///    up (the helper takes the mutex back) or has started a new helper (the helper exits);
+///  * the menu has no destructive item at its top level: each run is a submenu whose last item is "Stop &lt;exe&gt;", and
+///    "Stop all" (only with 2+ runs) is a submenu too, so a stray click near the icon can at most open a submenu. A
+///    click on the icon while the menu is open only closes it, and the click (or double-click) that closed it never
+///    reopens it (<see cref="ReopenGuard"/>);
 ///  * Stop / Stop all set the run's named stop event (<see cref="ParallelRuns.StopEventName"/>). The run then ends its
 ///    job and cleans up exactly as on a timeout (exit code 130). Only a run whose ghostrun has not exited
 ///    <see cref="UnresponsiveAfter"/> after that is terminated, and its watchdog or the next run repairs the leftovers.
@@ -90,6 +94,9 @@ internal static unsafe class TrayIcon
     private static uint s_taskbarCreated;
     private static bool s_iconAdded;
     private static nint s_icon;
+    private static (int W, int H, bool Light) s_iconKey;
+    private static bool s_menuOpen;
+    private static long s_menuClosedAt;
     private static string s_tip = "";
     private static List<ParallelRuns.RunInfo> s_runs = [];
     private static long s_lastActive;
@@ -103,13 +110,14 @@ internal static unsafe class TrayIcon
     {
         s_mutex = TryTakeMutex();
         if (s_mutex is null) return 0; // another helper serves this registry
-        Log($"started (mutex {MutexName}, desktop {CurrentDesktopHint()})");
+        Win32Process.IsProcessInJob(Win32Process.GetCurrentProcess(), 0, out bool inJob);
+        Log($"started (mutex {MutexName}, desktop {CurrentDesktopHint()}{(inJob ? ", inside a job: ends with its caller's job" : "")})");
         try
         {
             SetProcessDpiAwarenessContext(-4); // per-monitor v2: crisp icon and menu
             s_taskbarCreated = RegisterWindowMessage("TaskbarCreated");
             s_hwnd = CreateHiddenWindow();
-            s_icon = CreateGlyph(GetSystemMetrics(SM_CXSMICON) is > 0 and var s ? s : 16);
+            EnsureGlyph();
             s_lastActive = Stopwatch.GetTimestamp();
             Refresh();
             SetTimer(s_hwnd, TimerId, PollMs, 0);
@@ -184,10 +192,18 @@ internal static unsafe class TrayIcon
                     Refresh();
                     return 0;
                 case CallbackMessage:
+                    // NOTIFYICON_VERSION_4: the event is in LOWORD(lParam), the anchor point in wParam. Only a completed
+                    // click (NIN_SELECT, sent on button-up), Enter/Space (NIN_KEYSELECT) and a right click / Shift+F10
+                    // (WM_CONTEXTMENU) count; WM_LBUTTONDBLCLK and the raw button messages are ignored.
                     uint ev = (uint)(lParam & 0xFFFF);
                     if (ev is NIN_SELECT or NIN_KEYSELECT or WM_CONTEXTMENU)
-                        ShowMenu((short)(wParam & 0xFFFF), (short)((wParam >> 16) & 0xFFFF));
+                        OnIconActivated(ev, (short)(wParam & 0xFFFF), (short)((wParam >> 16) & 0xFFFF));
                     return 0;
+                case WM_SETTINGCHANGE: // light/dark taskbar switched (lParam "ImmersiveColorSet"), icon metrics changed
+                case WM_DISPLAYCHANGE:
+                case WM_DPICHANGED:
+                    EnsureGlyph();
+                    break;
                 case WM_QUERYENDSESSION:
                     return 1;
                 case WM_ENDSESSION:
@@ -201,7 +217,8 @@ internal static unsafe class TrayIcon
             }
             if (msg == s_taskbarCreated && s_taskbarCreated != 0)
             {
-                s_iconAdded = false; // Explorer restarted: our icon is gone
+                s_iconAdded = false; // Explorer restarted (also after a DPI change): our icon is gone
+                EnsureGlyph();
                 UpdateIcon();
                 return 0;
             }
@@ -235,6 +252,7 @@ internal static unsafe class TrayIcon
         TimeSpan idle = Stopwatch.GetElapsedTime(s_lastActive);
         if (!s_sawRun && Stopwatch.GetElapsedTime(s_startedAt) < StartupWait) return;
         if (s_sawRun && idle < Grace) { UpdateIcon(); return; }
+        if (s_menuOpen) return; // never tear the window down under an open menu: exit once it has closed
 
         RemoveIcon();
         ReleaseMutex();
@@ -300,32 +318,97 @@ internal static unsafe class TrayIcon
 
     private static NOTIFYICONDATAW NewData() => new() { cbSize = (uint)sizeof(NOTIFYICONDATAW), hWnd = s_hwnd, uID = 1 };
 
+    /// <summary>How long after the menu closed a click on the icon still counts as the click (or the second click of a
+    /// double-click) that closed it, and is ignored: Explorer reports the button-up of a click that dismissed the menu.</summary>
+    private static TimeSpan ReopenGuard => TimeSpan.FromMilliseconds(Math.Clamp(GetDoubleClickTime(), 250u, 900u));
+
+    private static void OnIconActivated(uint ev, int x, int y)
+    {
+        if (s_menuOpen)
+        {
+            // Re-entered from the menu's own modal loop: a click on the icon while the menu is open only closes it.
+            EndMenu();
+            return;
+        }
+        if (s_menuClosedAt != 0 && Stopwatch.GetElapsedTime(s_menuClosedAt) < ReopenGuard)
+        {
+            Log($"icon event 0x{ev:X} right after the menu closed: ignored");
+            return;
+        }
+        ShowMenu(x, y);
+    }
+
+    private const uint MenuFlags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_VERTICAL;
+
+    /// <summary>
+    /// The menu. Its top level only informs and opens submenus: a header, one submenu per run, and "Stop all" as a
+    /// submenu when 2+ runs are active. The commands that stop something are one level down.
+    /// </summary>
     private static void ShowMenu(int x, int y)
     {
         var runs = TrayRuns();
-        nint menu = CreatePopupMenu();
+        nint menu = CreatePopupMenu(); // DestroyMenu(menu) also destroys the submenus appended to it
         if (menu == 0) return;
         try
         {
-            if (runs.Count == 0) AppendMenu(menu, MF_STRING | MF_GRAYED, 0, "No GhostRun runs");
+            AppendMenu(menu, MF_STRING | MF_GRAYED, 0, runs.Count == 0 ? "GhostRun — no active runs" : $"GhostRun — {runs.Count} running");
+            if (runs.Count > 0) AppendMenu(menu, MF_SEPARATOR, 0, null);
             for (int i = 0; i < runs.Count; i++)
             {
                 var r = runs[i];
-                string name = r.Command.Length > 0 ? r.Command : $"ghostrun pid {r.OwnerPid}";
+                string name = MenuText(r.Command.Length > 0 ? r.Command : $"ghostrun pid {r.OwnerPid}");
+                string elapsed = Elapsed(DateTime.UtcNow - r.StartedUtc);
                 bool stopping = s_stopRequested.ContainsKey((r.OwnerPid, r.StartTicks));
-                string text = $"{name} ({Elapsed(DateTime.UtcNow - r.StartedUtc)}) — {(stopping ? "stopping…" : "Stop")}";
-                AppendMenu(menu, MF_STRING | (stopping ? MF_GRAYED : 0), CmdFirstRun + (nuint)i, text);
+                nint sub = CreatePopupMenu();
+                if (sub == 0) continue;
+                AppendMenu(sub, MF_STRING | MF_GRAYED, 0, $"ghostrun PID {r.OwnerPid} · Running {elapsed}");
+                AppendMenu(sub, MF_SEPARATOR, 0, null);
+                AppendMenu(sub, MF_STRING | (stopping ? MF_GRAYED : 0), CmdFirstRun + (nuint)i, stopping ? $"Stopping {name}…" : $"Stop {name}");
+                AppendMenu(menu, MF_POPUP, (nuint)sub, stopping ? $"{name} ({elapsed}) — stopping…" : $"{name} ({elapsed})");
             }
-            if (runs.Count > 0)
+            if (runs.Count >= 2)
             {
-                AppendMenu(menu, MF_SEPARATOR, 0, null);
-                AppendMenu(menu, MF_STRING, CmdStopAll, runs.Count == 1 ? "Stop" : $"Stop all ({runs.Count})");
+                nint sub = CreatePopupMenu();
+                if (sub != 0)
+                {
+                    AppendMenu(sub, MF_STRING, CmdStopAll, $"Stop all {runs.Count} runs");
+                    AppendMenu(menu, MF_SEPARATOR, 0, null);
+                    AppendMenu(menu, MF_POPUP, (nuint)sub, "Stop all");
+                }
             }
-            if (x == 0 && y == 0 && GetCursorPos(out POINT pt)) { x = pt.X; y = pt.Y; }
+
+            // Open the menu beside the icon, never over it: the icon's rectangle (also inside Windows 11's overflow
+            // flyout) is excluded, so a second click on the icon hits the icon, not a menu item.
+            var id = new NOTIFYICONIDENTIFIER { cbSize = (uint)sizeof(NOTIFYICONIDENTIFIER), hWnd = s_hwnd, uID = 1 };
+            bool haveCursor = GetCursorPos(out POINT cursor);
+            RECT exclude;
+            if (Shell_NotifyIconGetRect(&id, out RECT icon) == 0)
+            {
+                exclude = icon;
+                x = haveCursor && cursor.X >= icon.Left && cursor.X < icon.Right ? cursor.X : icon.Left;
+            }
+            else
+            {
+                if (haveCursor) { x = cursor.X; y = cursor.Y; } // else the anchor point Explorer sent
+                exclude = new RECT { Left = x - 2, Top = y - 2, Right = x + 2, Bottom = y + 2 };
+            }
+            var tpm = new TPMPARAMS { cbSize = (uint)sizeof(TPMPARAMS), rcExclude = exclude };
+
             SetForegroundWindow(s_hwnd); // required, or the menu does not close when the user clicks elsewhere
-            int cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_BOTTOMALIGN, x, y, s_hwnd, 0);
-            PostMessage(s_hwnd, WM_NULL, 0, 0);
-            if (cmd == (int)CmdStopAll) foreach (var r in runs) RequestStop(r);
+            int cmd;
+            s_menuOpen = true;
+            try { cmd = TrackPopupMenuEx(menu, MenuFlags, x, exclude.Top, s_hwnd, &tpm); }
+            finally
+            {
+                s_menuOpen = false;
+                s_menuClosedAt = Stopwatch.GetTimestamp();
+            }
+            PostMessage(s_hwnd, WM_NULL, 0, 0); // lets the next click outside close a menu reliably (KB135788)
+            if (cmd == (int)CmdStopAll)
+            {
+                Log($"menu: Stop all {runs.Count} runs");
+                foreach (var r in runs) RequestStop(r);
+            }
             else if (cmd >= (int)CmdFirstRun && cmd - (int)CmdFirstRun < runs.Count) RequestStop(runs[cmd - (int)CmdFirstRun]);
         }
         finally
@@ -333,6 +416,9 @@ internal static unsafe class TrayIcon
             DestroyMenu(menu);
         }
     }
+
+    /// <summary>A single '&amp;' in menu text underlines the next letter: show it as written.</summary>
+    private static string MenuText(string text) => text.Replace("&", "&&");
 
     /// <summary>Sets the run's stop event; the run then cleans up and exits by itself.</summary>
     private static void RequestStop(ParallelRuns.RunInfo run)
@@ -372,21 +458,66 @@ internal static unsafe class TrayIcon
         : t.TotalMinutes >= 1 ? $"{(int)t.TotalMinutes}m {t.Seconds:00}s"
         : $"{Math.Max(0, (int)t.TotalSeconds)}s";
 
-    private static nint CreateGlyph(int size)
+    /// <summary>
+    /// (Re)creates the glyph when the small-icon size at the taskbar's DPI or the taskbar's light/dark mode changed, and
+    /// hands it to the notification area. Called at start-up, on WM_SETTINGCHANGE / WM_DISPLAYCHANGE / WM_DPICHANGED,
+    /// and when Explorer restarts (TaskbarCreated).
+    /// </summary>
+    private static void EnsureGlyph()
     {
-        byte[] pixels = TrayIconArt.Render(size);
+        uint dpi = s_hwnd != 0 && GetDpiForWindow(s_hwnd) is > 0 and var d ? d : 96;
+        int w = GetSystemMetricsForDpi(SM_CXSMICON, dpi) is > 0 and var cx ? cx : 16;
+        int h = GetSystemMetricsForDpi(SM_CYSMICON, dpi) is > 0 and var cy ? cy : w;
+        var key = (W: w, H: h, Light: TaskbarIsLight());
+        if (s_icon != 0 && key == s_iconKey) return;
+        nint icon = CreateGlyph(w, h, key.Light);
+        nint old = s_icon;
+        s_icon = icon;
+        s_iconKey = key;
+        if (s_iconAdded)
+        {
+            var data = NewData();
+            data.uFlags = NIF_ICON;
+            data.hIcon = s_icon;
+            Shell_NotifyIcon(NIM_MODIFY, &data);
+        }
+        if (old != 0) DestroyIcon(old);
+        Log($"glyph {w}x{h} at {dpi} dpi for a {(key.Light ? "light" : "dark")} taskbar");
+    }
+
+    /// <summary>
+    /// True when the taskbar is light (Settings &gt; Personalization &gt; Colors &gt; "Choose your default Windows mode").
+    /// No value: dark, Windows' default. GHOSTRUN_TRAY_THEME=light|dark overrides it (tests).
+    /// </summary>
+    private static bool TaskbarIsLight()
+    {
+        switch (Environment.GetEnvironmentVariable("GHOSTRUN_TRAY_THEME"))
+        {
+            case "light": return true;
+            case "dark": return false;
+        }
+        try
+        {
+            using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+            return key?.GetValue("SystemUsesLightTheme") is int v && v != 0;
+        }
+        catch (Exception) { return false; }
+    }
+
+    private static nint CreateGlyph(int width, int height, bool lightTaskbar)
+    {
+        byte[] pixels = TrayIconArt.Render(width, height, lightTaskbar);
         var bmi = new BITMAPINFOHEADER
         {
-            biSize = (uint)sizeof(BITMAPINFOHEADER), biWidth = size, biHeight = -size, // top-down
+            biSize = (uint)sizeof(BITMAPINFOHEADER), biWidth = width, biHeight = -height, // top-down 32-bit ARGB
             biPlanes = 1, biBitCount = 32,
         };
         nint color = CreateDIBSection(0, &bmi, 0, out void* bits, 0, 0);
         if (color == 0) throw Win32Error.Last("CreateDIBSection");
         Marshal.Copy(pixels, 0, (nint)bits, pixels.Length);
-        int maskBytes = ((size + 15) / 16) * 2 * size;
-        byte* mask = stackalloc byte[maskBytes]; // all 0: the alpha channel decides
-        for (int i = 0; i < maskBytes; i++) mask[i] = 0;
-        nint hMask = CreateBitmap(size, size, 1, 1, mask);
+        var mask = new byte[((width + 15) / 16) * 2 * height]; // 1 bpp, WORD-aligned rows, all 0: the alpha channel decides
+        nint hMask;
+        fixed (byte* m = mask) hMask = CreateBitmap(width, height, 1, 1, m);
         try
         {
             var info = new ICONINFO { fIcon = 1, hbmMask = hMask, hbmColor = color };
