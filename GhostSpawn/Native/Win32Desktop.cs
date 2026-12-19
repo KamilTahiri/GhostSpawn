@@ -2,7 +2,7 @@
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
-namespace GhostRun.Native;
+namespace GhostSpawn.Native;
 
 /// <summary>Raw user32 desktop / window-station imports.</summary>
 internal static unsafe partial class Win32Desktop
@@ -57,10 +57,10 @@ internal sealed unsafe class HiddenDesktop : IDisposable
 {
     private readonly SafeDesktopHandle _handle;
 
-    /// <summary>Short name, e.g. <c>GhostRun_1234</c>.</summary>
+    /// <summary>Short name, e.g. <c>GhostSpawn_1234</c>.</summary>
     public string Name { get; }
 
-    /// <summary>Value for STARTUPINFO.lpDesktop, e.g. <c>WinSta0\GhostRun_1234</c>.</summary>
+    /// <summary>Value for STARTUPINFO.lpDesktop, e.g. <c>WinSta0\GhostSpawn_1234</c>.</summary>
     public string FullName { get; }
 
     private HiddenDesktop(SafeDesktopHandle handle, string name, string windowStation)

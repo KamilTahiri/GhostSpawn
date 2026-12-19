@@ -1,15 +1,15 @@
 using System.Diagnostics;
-using GhostRun.Native;
+using GhostSpawn.Native;
 
-namespace GhostRun;
+namespace GhostSpawn;
 
 /// <summary>
-/// The ghostrun runs active right now, so that a run can tell another run's processes from the user's own.
+/// The ghostspawn runs active right now, so that a run can tell another run's processes from the user's own.
 ///
 /// AudioMuter treats a session of the app it mutes, but outside its own job, as the user's own copy of that app, and
-/// unmutes it if it starts muted (it inherited the mute Windows persisted). With two ghostrun runs of the same exe at
+/// unmutes it if it starts muted (it inherited the mute Windows persisted). With two ghostspawn runs of the same exe at
 /// once, each would take the other's wrapped process for such a copy and unmute it. So every run publishes its job name
-/// in %USERPROFILE%\.ghostrun\runs\&lt;pid&gt;.&lt;start&gt;.job before its command starts, and a run checks an outside process
+/// in %USERPROFILE%\.ghostspawn\runs\&lt;pid&gt;.&lt;start&gt;.job before its command starts, and a run checks an outside process
 /// against the jobs listed there. Files of runs that are gone (killed) are deleted by whoever finds them.
 ///
 /// Next to it, &lt;pid&gt;.&lt;start&gt;.info describes the run for the tray icon's flyout (see <see cref="TrayIcon"/>): the
@@ -18,14 +18,14 @@ namespace GhostRun;
 /// changes). Every run owns the named events <see cref="StopEventName"/> (setting it asks that run to end its command and
 /// clean up as on a timeout) and <see cref="MuteEventName"/> / <see cref="UnmuteEventName"/> (the run mutes or unmutes
 /// its job's audio, see <see cref="AudioMuter.RequestMuting"/>; the tray never touches audio itself). The .job format is
-/// unchanged, so ghostrun 0.3.x runs still read it.
+/// unchanged, so ghostspawn 0.3.x runs still read it.
 /// </summary>
 internal static class ParallelRuns
 {
     private static readonly string Folder = Path.Combine(JournalStore.Folder, "runs");
 
     /// <summary>A run that is active right now, as the tray icon lists it.</summary>
-    /// <param name="Audio">"muted", "unmuted", or "" for a run that does not say (ghostrun 0.4.0 and older).</param>
+    /// <param name="Audio">"muted", "unmuted", or "" for a run that does not say (ghostspawn 0.4.0 and older).</param>
     public sealed record RunInfo(int OwnerPid, long StartTicks, string Command, bool NoTray = false, string ExePath = "", string Audio = "")
     {
         public string StopEvent => StopEventName(OwnerPid, StartTicks);
@@ -34,15 +34,15 @@ internal static class ParallelRuns
         public DateTime StartedUtc => new(StartTicks, DateTimeKind.Utc);
     }
 
-    /// <summary>Start time of this ghostrun process, as used in its entry's file name and its stop event's name.</summary>
+    /// <summary>Start time of this ghostspawn process, as used in its entry's file name and its stop event's name.</summary>
     public static long OwnStartTicks { get; } = StartTicks(Environment.ProcessId) ?? 0;
 
     /// <summary>Name of the event that asks run <paramref name="ownerPid"/> to stop (Local\: this session only).</summary>
-    public static string StopEventName(int ownerPid, long startTicks) => $@"Local\GhostRun.Stop.{ownerPid}.{startTicks}";
+    public static string StopEventName(int ownerPid, long startTicks) => $@"Local\GhostSpawn.Stop.{ownerPid}.{startTicks}";
 
     /// <summary>Names of the events that ask run <paramref name="ownerPid"/> to mute / unmute its job's audio.</summary>
-    public static string MuteEventName(int ownerPid, long startTicks) => $@"Local\GhostRun.Mute.{ownerPid}.{startTicks}";
-    public static string UnmuteEventName(int ownerPid, long startTicks) => $@"Local\GhostRun.Unmute.{ownerPid}.{startTicks}";
+    public static string MuteEventName(int ownerPid, long startTicks) => $@"Local\GhostSpawn.Mute.{ownerPid}.{startTicks}";
+    public static string UnmuteEventName(int ownerPid, long startTicks) => $@"Local\GhostSpawn.Unmute.{ownerPid}.{startTicks}";
 
     /// <summary>Publishes this run's job; dispose to withdraw it. Never throws: without it only the safeguard is lost.</summary>
     /// <param name="command">What the tray menu shows for this run (the program's file name).</param>
@@ -92,7 +92,7 @@ internal static class ParallelRuns
         }
     }
 
-    /// <summary>Runs whose ghostrun is still alive, oldest first; entries of runs that are gone are deleted.</summary>
+    /// <summary>Runs whose ghostspawn is still alive, oldest first; entries of runs that are gone are deleted.</summary>
     public static List<RunInfo> Active()
     {
         var runs = new List<RunInfo>();
@@ -101,7 +101,7 @@ internal static class ParallelRuns
             if (StartTicks(owner) is not { } now || (start != 0 && now != start)) { DeleteEntry(file); continue; }
             string[] lines;
             try { lines = File.ReadAllLines(Path.ChangeExtension(file, ".info")); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { lines = []; } // ghostrun 0.3.x
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { lines = []; } // ghostspawn 0.3.x
             var extra = lines.Skip(1).Select(l => l.Trim()).ToList();
             string Value(string key) => extra.FirstOrDefault(l => l.StartsWith(key + "=", StringComparison.Ordinal))?[(key.Length + 1)..] ?? "";
             runs.Add(new RunInfo(owner, start, lines.Length > 0 ? lines[0].Trim() : "", extra.Contains("no-tray"), Value("path"), Value("audio")));
@@ -124,7 +124,7 @@ internal static class ParallelRuns
             if (owner == ownerPid) DeleteEntry(file);
     }
 
-    /// <summary>True if <paramref name="pid"/> is a process of another, still running ghostrun run.</summary>
+    /// <summary>True if <paramref name="pid"/> is a process of another, still running ghostspawn run.</summary>
     public static bool IsInOtherRun(uint pid)
     {
         foreach (string file in LiveOthers())

@@ -1,18 +1,18 @@
-# Cross-environment journal test: a ghostrun inside an MSIX sandbox (e.g. started by Claude Desktop) and a
-# ghostrun started from a normal terminal must use the same physical audio journal, so that a force-kill
+# Cross-environment journal test: a ghostspawn inside an MSIX sandbox (e.g. started by Claude Desktop) and a
+# ghostspawn started from a normal terminal must use the same physical audio journal, so that a force-kill
 # in one environment is repaired by the other. Run this from inside the sandbox (an agent shell).
 # The "outside" side is started by explorer.exe through a minimized shortcut, which puts it outside the
 # package's container; LOCALAPPDATA marker files prove it really is outside.
 # Exit code = number of failed checks.
-param([string]$Exe = "$PSScriptRoot\..\..\GhostRun\bin\Release\net10.0\win-x64\ghostrun.exe")
+param([string]$Exe = "$PSScriptRoot\..\..\GhostSpawn\bin\Release\net10.0\win-x64\ghostspawn.exe")
 $ErrorActionPreference = 'Continue'
-$env:GHOSTRUN_NO_TRAY = '1'   # no notification-area icon for these runs (tray-test.ps1 covers it)
-$env:GHOSTRUN_NO_WATCHDOG = '1'   # this test needs the leftovers a kill leaves (the watchdog would clean them)
+$env:GHOSTSPAWN_NO_TRAY = '1'   # no notification-area icon for these runs (tray-test.ps1 covers it)
+$env:GHOSTSPAWN_NO_WATCHDOG = '1'   # this test needs the leftovers a kill leaves (the watchdog would clean them)
 Add-Type -Path "$PSScriptRoot\..\AudioSessions.cs"
 $Exe = (Resolve-Path $Exe).Path
 $root = (Resolve-Path "$PSScriptRoot\..\..").Path
 $fixture = Join-Path $root 'tests\fixtures\play-silence.ps1'
-$journal = Join-Path $env:USERPROFILE '.ghostrun\audio-journal.json'
+$journal = Join-Path $env:USERPROFILE '.ghostspawn\audio-journal.json'
 $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
 $work = Join-Path $root ".probe-$id"   # inside the project folder: never virtualized
 New-Item -ItemType Directory -Force $work | Out-Null
@@ -23,12 +23,12 @@ function Normal-Run-Muted {
     $p = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$fixture`"", '-Seconds', '8' -WindowStyle Hidden -PassThru
     $m = @()
     for ($i = 0; $i -lt 150 -and $m.Count -eq 0 -and -not $p.HasExited; $i++) {
-        $m = @([GhostRunTests.AudioSessions]::List() | Where-Object { $_.Pid -eq $p.Id } | ForEach-Object { $_.Muted })
+        $m = @([GhostSpawnTests.AudioSessions]::List() | Where-Object { $_.Pid -eq $p.Id } | ForEach-Object { $_.Muted })
         if ($m.Count -eq 0) { Start-Sleep -Milliseconds 100 }
     }
     $p.WaitForExit(); return $m
 }
-# Waits until ghostrun has muted the app and journaled it, so a kill leaves the leftover this test is about.
+# Waits until ghostspawn has muted the app and journaled it, so a kill leaves the leftover this test is about.
 function Wait-Journaled {
     for ($i = 0; $i -lt 150; $i++) {
         if ((Test-Path $journal) -and (Get-Content $journal -Raw -ErrorAction SilentlyContinue) -match 'powershell\.exe') { return }
@@ -38,13 +38,13 @@ function Wait-Journaled {
 
 # Markers created inside: the profile one must be visible outside, the LOCALAPPDATA one must not (if sandboxed).
 New-Item -ItemType Directory -Force (Split-Path $journal) | Out-Null
-Set-Content (Join-Path $env:USERPROFILE ".ghostrun\probe-$id-inside.txt") 'inside'
-New-Item -ItemType Directory -Force (Join-Path $env:LOCALAPPDATA "GhostRunProbe-$id") | Out-Null
-Set-Content (Join-Path $env:LOCALAPPDATA "GhostRunProbe-$id\inside.txt") 'inside'
-$sandboxed = @(Get-ChildItem "$env:LOCALAPPDATA\Packages\*\LocalCache\Local\GhostRunProbe-$id" -ErrorAction SilentlyContinue).Count -gt 0
+Set-Content (Join-Path $env:USERPROFILE ".ghostspawn\probe-$id-inside.txt") 'inside'
+New-Item -ItemType Directory -Force (Join-Path $env:LOCALAPPDATA "GhostSpawnProbe-$id") | Out-Null
+Set-Content (Join-Path $env:LOCALAPPDATA "GhostSpawnProbe-$id\inside.txt") 'inside'
+$sandboxed = @(Get-ChildItem "$env:LOCALAPPDATA\Packages\*\LocalCache\Local\GhostSpawnProbe-$id" -ErrorAction SilentlyContinue).Count -gt 0
 "this shell is inside an MSIX sandbox (LOCALAPPDATA writes redirected): $sandboxed"
 
-# 1. inside: force-kill a ghostrun while it has powershell.exe muted
+# 1. inside: force-kill a ghostspawn while it has powershell.exe muted
 $g = Start-Process $Exe -ArgumentList @('-t', '20', '--', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$fixture`"", '-Seconds', '20') -WindowStyle Hidden -PassThru
 Wait-Journaled
 Stop-Process -Id $g.Id -Force; Start-Sleep -Milliseconds 500
@@ -71,7 +71,7 @@ else {
         if ($k -eq 'repairLog') { $repairLogs += $v } else { $res[$k] = $v }
     }
     $repairLogs | ForEach-Object { "  outside: $_" }
-    Check ($res.seesInsideProfileMarker -eq 'True') 'outside sees the file created inside under %USERPROFILE%\.ghostrun (same physical file)'
+    Check ($res.seesInsideProfileMarker -eq 'True') 'outside sees the file created inside under %USERPROFILE%\.ghostspawn (same physical file)'
     if ($sandboxed) {
         Check ($res.seesInsideLocalAppDataMarker -eq 'False') 'outside does NOT see the file created inside under %LOCALAPPDATA% (proves it runs outside the sandbox)'
     }
@@ -91,7 +91,7 @@ Check (-not ((Test-Path $journal) -and (Get-Content $journal -Raw) -match 'power
 $m = Normal-Run-Muted
 Check ($m.Count -gt 0 -and -not ($m -contains $true)) "afterwards a normal powershell.exe is not muted ($($m -join ','))"
 
-Remove-Item (Join-Path $env:USERPROFILE ".ghostrun\probe-$id-inside.txt") -ErrorAction SilentlyContinue
-Remove-Item (Join-Path $env:LOCALAPPDATA "GhostRunProbe-$id") -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $env:USERPROFILE ".ghostspawn\probe-$id-inside.txt") -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $env:LOCALAPPDATA "GhostSpawnProbe-$id") -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
 exit $failed

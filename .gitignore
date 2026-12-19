@@ -39,3 +39,7 @@ Desktop.ini
 
 # Cross-environment test scratch folders
 .probe-*/
+
+# Local recordings
+*.mp4
+*.mkv

@@ -1,4 +1,4 @@
-namespace GhostRun;
+namespace GhostSpawn;
 
 /// <summary>
 /// The tray glyph, drawn in code (no resource files): a one-colour ghost silhouette with see-through eyes, in the style

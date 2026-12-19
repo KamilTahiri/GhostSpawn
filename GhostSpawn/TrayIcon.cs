@@ -2,18 +2,18 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
-using GhostRun.Native;
-using static GhostRun.Native.Win32Tray;
+using GhostSpawn.Native;
+using static GhostSpawn.Native.Win32Tray;
 
-namespace GhostRun;
+namespace GhostSpawn;
 
 /// <summary>
-/// <c>ghostrun --tray</c>: an on-demand notification-area icon that lists the active ghostrun runs and can stop them.
+/// <c>ghostspawn --tray</c>: an on-demand notification-area icon that lists the active ghostspawn runs and can stop them.
 ///
 /// Lifecycle (no process while nothing runs):
 ///  * every run publishes itself in <see cref="ParallelRuns"/> and then calls <see cref="EnsureRunning"/>: if no tray
 ///    helper holds the session's tray mutex, it starts one, detached and on the visible desktop (WinSta0\Default);
-///  * the helper polls the registry every 250 ms, keeps the tooltip at "GhostRun - N running", and once no run has
+///  * the helper polls the registry every 250 ms, keeps the tooltip at "GhostSpawn - N running", and once no run has
 ///    been active for <see cref="Grace"/> it removes the icon (NIM_DELETE) and exits. Before it exits it releases the
 ///    mutex and looks once more: a run that published itself meanwhile, and saw the mutex still held, is then picked
 ///    up (the helper takes the mutex back) or has started a new helper (the helper exits);
@@ -21,17 +21,17 @@ namespace GhostRun;
 ///    time, a Mute / Unmute toggle and a Stop button, and "Stop all" with 2+ runs. A click on the icon while it is open
 ///    only closes it, and the click (or double-click) that closed it never reopens it (<see cref="ReopenGuard"/>);
 ///  * Stop / Stop all set the run's named stop event (<see cref="ParallelRuns.StopEventName"/>). The run then ends its
-///    job and cleans up exactly as on a timeout (exit code 130). Only a run whose ghostrun has not exited
+///    job and cleans up exactly as on a timeout (exit code 130). Only a run whose ghostspawn has not exited
 ///    <see cref="UnresponsiveAfter"/> after that is terminated, and its watchdog or the next run repairs the leftovers.
 ///    Mute / Unmute set the run's mute or unmute event: the run itself changes its audio (the helper never calls WASAPI).
 ///
 /// The helper is pure Win32 (Shell_NotifyIconW, a hidden window, a GDI-painted popup), never part of a run, and a failure
-/// here never affects a run: <see cref="EnsureRunning"/> swallows every error. Diagnostics: %USERPROFILE%\.ghostrun\tray.log.
-/// The mutex name is derived from the registry folder, so a GHOSTRUN_HOME of its own (tests) gets a helper of its own.
+/// here never affects a run: <see cref="EnsureRunning"/> swallows every error. Diagnostics: %USERPROFILE%\.ghostspawn\tray.log.
+/// The mutex name is derived from the registry folder, so a GHOSTSPAWN_HOME of its own (tests) gets a helper of its own.
 /// </summary>
 internal static unsafe class TrayIcon
 {
-    /// <summary>How long the icon outlives the last run. A ghostrun takes ~0.5-1.5 s from its start to publishing
+    /// <summary>How long the icon outlives the last run. A ghostspawn takes ~0.5-1.5 s from its start to publishing
     /// itself (single-file start-up, desktop and job setup), so a shorter grace would make back-to-back runs flicker.</summary>
     public static readonly TimeSpan Grace = TimeSpan.FromSeconds(3);
     public static readonly TimeSpan UnresponsiveAfter = TimeSpan.FromSeconds(20);
@@ -39,11 +39,11 @@ internal static unsafe class TrayIcon
     private const uint CallbackMessage = WM_APP + 1;
     private const uint TimerId = 1, PollMs = 250;
 
-    public static string MutexName { get; } = $@"Local\GhostRunTray.{FolderHash()}";
+    public static string MutexName { get; } = $@"Local\GhostSpawnTray.{FolderHash()}";
     private static readonly string LogPath = Path.Combine(JournalStore.Folder, "tray.log");
 
-    /// <summary>GHOSTRUN_NO_TRAY=1 (or true) never shows the icon.</summary>
-    public static bool DisabledByEnvironment => Environment.GetEnvironmentVariable("GHOSTRUN_NO_TRAY") is "1" or "true";
+    /// <summary>GHOSTSPAWN_NO_TRAY=1 (or true) never shows the icon.</summary>
+    public static bool DisabledByEnvironment => Environment.GetEnvironmentVariable("GHOSTSPAWN_NO_TRAY") is "1" or "true";
 
     // ---- run side -------------------------------------------------------------------------------------------------
 
@@ -58,7 +58,7 @@ internal static unsafe class TrayIcon
             if (!InteractiveSession(out string why)) { log?.Invoke($"tray: not started ({why})"); return; }
             if (Mutex.TryOpenExisting(MutexName, out Mutex? existing)) { existing.Dispose(); log?.Invoke("tray: helper already running"); return; }
             string exe = Environment.ProcessPath ?? throw new InvalidOperationException("own path unknown");
-            string desktop = Environment.GetEnvironmentVariable("GHOSTRUN_TRAY_DESKTOP") is { Length: > 0 } d ? d : @"WinSta0\Default";
+            string desktop = Environment.GetEnvironmentVariable("GHOSTSPAWN_TRAY_DESKTOP") is { Length: > 0 } d ? d : @"WinSta0\Default";
             uint pid = DetachedProcess.Start(exe, $"{CommandLineBuilder.Quote(exe)} --tray", out bool brokeAway, desktop);
             log?.Invoke($"tray: helper pid {pid} started on {desktop}" + (brokeAway ? "" : " (inside the caller's job)"));
         }
@@ -163,12 +163,12 @@ internal static unsafe class TrayIcon
     }
 
     private static string CurrentDesktopHint() =>
-        Environment.GetEnvironmentVariable("GHOSTRUN_TRAY_DESKTOP") is { Length: > 0 } d ? d : @"WinSta0\Default";
+        Environment.GetEnvironmentVariable("GHOSTSPAWN_TRAY_DESKTOP") is { Length: > 0 } d ? d : @"WinSta0\Default";
 
     private static nint CreateHiddenWindow()
     {
         nint instance = GetModuleHandle(0);
-        fixed (char* cls = "GhostRunTrayWindow")
+        fixed (char* cls = "GhostSpawnTrayWindow")
         {
             var wc = new WNDCLASSEXW { cbSize = (uint)sizeof(WNDCLASSEXW), lpfnWndProc = &WndProc, hInstance = instance, lpszClassName = cls };
             if (RegisterClassEx(&wc) == 0) throw Win32Error.Last("RegisterClassExW");
@@ -269,16 +269,16 @@ internal static unsafe class TrayIcon
     /// <summary>The runs the icon lists, as of the last poll (every 250 ms).</summary>
     internal static IReadOnlyList<ParallelRuns.RunInfo> Runs => s_runs;
 
-    /// <summary>Active runs that did not opt out of the tray (--no-tray, GHOSTRUN_NO_TRAY=1).</summary>
+    /// <summary>Active runs that did not opt out of the tray (--no-tray, GHOSTSPAWN_NO_TRAY=1).</summary>
     private static List<ParallelRuns.RunInfo> TrayRuns() => ParallelRuns.Active().Where(r => !r.NoTray).ToList();
 
     private static void UpdateIcon()
     {
         string tip = s_runs.Count switch
         {
-            0 => "GhostRun \u2014 finishing",
-            1 => "GhostRun — 1 running",
-            var n => $"GhostRun — {n} running",
+            0 => "GhostSpawn \u2014 finishing",
+            1 => "GhostSpawn — 1 running",
+            var n => $"GhostSpawn — {n} running",
         };
         if (s_iconAdded && tip == s_tip) return;
         var data = NewData();
@@ -354,7 +354,7 @@ internal static unsafe class TrayIcon
         }
         else
         {
-            Log($"pid {run.OwnerPid} has no stop event (older ghostrun?): left running");
+            Log($"pid {run.OwnerPid} has no stop event (older ghostspawn?): left running");
         }
     }
 
@@ -363,7 +363,7 @@ internal static unsafe class TrayIcon
     {
         if (!EventWaitHandle.TryOpenExisting(mute ? run.MuteEvent : run.UnmuteEvent, out EventWaitHandle? ev))
         {
-            Log($"pid {run.OwnerPid} has no {(mute ? "mute" : "unmute")} event (older ghostrun?)");
+            Log($"pid {run.OwnerPid} has no {(mute ? "mute" : "unmute")} event (older ghostspawn?)");
             return false;
         }
         using (ev) ev.Set();
@@ -421,13 +421,13 @@ internal static unsafe class TrayIcon
 
     /// <summary>
     /// True when the taskbar is light (Settings &gt; Personalization &gt; Colors &gt; "Choose your default Windows mode").
-    /// No value: dark, Windows' default. GHOSTRUN_TRAY_THEME=light|dark overrides it (tests).
+    /// No value: dark, Windows' default. GHOSTSPAWN_TRAY_THEME=light|dark overrides it (tests).
     /// </summary>
     internal static bool SystemIsLight() => TaskbarIsLight();
 
     private static bool TaskbarIsLight()
     {
-        switch (Environment.GetEnvironmentVariable("GHOSTRUN_TRAY_THEME"))
+        switch (Environment.GetEnvironmentVariable("GHOSTSPAWN_TRAY_THEME"))
         {
             case "light": return true;
             case "dark": return false;

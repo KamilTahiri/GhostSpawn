@@ -3,7 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Win32;
 
-namespace GhostRun;
+namespace GhostSpawn;
 
 /// <summary>
 /// Makes WPF apps render in software while a --screenshot run is active.
@@ -15,9 +15,9 @@ namespace GhostRun;
 ///
 /// WPF has no per-process switch an outsider can set, only the per-user value
 /// HKCU\Software\Microsoft\Avalon.Graphics\DisableHWAcceleration, read by each WPF process when it starts rendering.
-/// So ghostrun sets it for the run and puts the original state back afterwards. Concurrent ghostrun runs share one
-/// journal (%USERPROFILE%\.ghostrun\wpf-render.json: original state + owner PIDs); the last owner restores, and a
-/// run that finds a journal whose owners are all dead (ghostrun was hard-killed) restores it first.
+/// So ghostspawn sets it for the run and puts the original state back afterwards. Concurrent ghostspawn runs share one
+/// journal (%USERPROFILE%\.ghostspawn\wpf-render.json: original state + owner PIDs); the last owner restores, and a
+/// run that finds a journal whose owners are all dead (ghostspawn was hard-killed) restores it first.
 /// A user who already set DisableHWAcceleration=1 is left alone.
 /// </summary>
 internal static class WpfRendering
@@ -38,7 +38,7 @@ internal static class WpfRendering
             journal.Owners.RemoveAll(o => o.Pid == me.Pid || !o.IsAlive());
             journal.Owners.Add(me);
             Write(journal);
-            log?.Invoke($"wpf: software rendering already on for another ghostrun run (pids {string.Join(',', journal.Owners.Select(o => o.Pid))})");
+            log?.Invoke($"wpf: software rendering already on for another ghostspawn run (pids {string.Join(',', journal.Owners.Select(o => o.Pid))})");
             return true;
         }
 
@@ -54,7 +54,7 @@ internal static class WpfRendering
             log?.Invoke($"wpf: HKCU\\{KeyPath}\\{ValueName} has an unexpected type ({key.GetValueKind(ValueName)}): left as it is, WPF windows may capture blank");
             return false;
         }
-        // Journal first: if ghostrun dies between the two writes, the next run still knows what to put back.
+        // Journal first: if ghostspawn dies between the two writes, the next run still knows what to put back.
         Write(new Journal { Original = current as int?, Owners = [me] });
         key.SetValue(ValueName, 1, RegistryValueKind.DWord);
         log?.Invoke($"wpf: set HKCU\\{KeyPath}\\{ValueName}=1 for this run (was {(current is null ? "not set" : current)}; --keep-gpu to disable)");
@@ -67,12 +67,12 @@ internal static class WpfRendering
         if (journal is null) return true;
         int me = Environment.ProcessId;
         journal.Owners.RemoveAll(o => o.Pid == me || !o.IsAlive());
-        if (journal.Owners.Count > 0) { Write(journal); log?.Invoke("wpf: another ghostrun run still needs software rendering, value kept"); }
+        if (journal.Owners.Count > 0) { Write(journal); log?.Invoke("wpf: another ghostspawn run still needs software rendering, value kept"); }
         else Restore(journal, log, "restored");
         return true;
     }, onError: true);
 
-    /// <summary>Called at every start: undoes the change of a ghostrun run that was killed before it could restore it.</summary>
+    /// <summary>Called at every start: undoes the change of a ghostspawn run that was killed before it could restore it.</summary>
     public static void RepairIfOrphaned(Action<string>? log)
     {
         if (!File.Exists(FilePath)) return; // the common case: no lock, no I/O beyond one stat
@@ -80,7 +80,7 @@ internal static class WpfRendering
         {
             if (journal is null) return true;
             journal.Owners.RemoveAll(o => !o.IsAlive());
-            if (journal.Owners.Count == 0) Restore(journal, log, "repaired after an interrupted ghostrun run:");
+            if (journal.Owners.Count == 0) Restore(journal, log, "repaired after an interrupted ghostspawn run:");
             return true;
         }, onError: true);
     }
@@ -108,12 +108,12 @@ internal static class WpfRendering
     {
         try
         {
-            return JournalStore.WithLock(@"Local\GhostRun.WpfRender",
+            return JournalStore.WithLock(@"Local\GhostSpawn.WpfRender",
                 () => action(JournalStore.Read(FilePath, WpfJournalJson.Default.Journal, log)));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TimeoutException or System.Security.SecurityException)
         {
-            Console.Error.WriteLine($"ghostrun: WPF render switch ({FilePath}): {ex.Message}");
+            Console.Error.WriteLine($"ghostspawn: WPF render switch ({FilePath}): {ex.Message}");
             return onError;
         }
     }
@@ -133,7 +133,7 @@ internal static class WpfRendering
         public List<Owner> Owners { get; set; } = [];
     }
 
-    /// <summary>A ghostrun process; the start time guards against PID reuse.</summary>
+    /// <summary>A ghostspawn process; the start time guards against PID reuse.</summary>
     internal sealed class Owner
     {
         public int Pid { get; set; }

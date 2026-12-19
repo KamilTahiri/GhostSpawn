@@ -1,11 +1,11 @@
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.Marshalling;
 
-namespace GhostRun.Native;
+namespace GhostSpawn.Native;
 
 // Windows Core Audio (MMDevice + WASAPI session) interfaces, declared with the COM source generator
 // so they work in a trimmed single-file build (classic [ComImport] interop is disabled by trimming).
-// Every vtable slot is declared in order; slots ghostrun never calls use placeholder signatures.
+// Every vtable slot is declared in order; slots ghostspawn never calls use placeholder signatures.
 
 internal static partial class Win32Audio
 {
@@ -118,7 +118,7 @@ internal partial interface IAudioSessionControl2
 
 /// <summary>
 /// Callback the session manager invokes when any process creates a new audio session on that endpoint.
-/// Implemented by ghostrun (see AudioMuter.SessionCreatedSink); <paramref name="newSession"/> is a borrowed
+/// Implemented by ghostspawn (see AudioMuter.SessionCreatedSink); <paramref name="newSession"/> is a borrowed
 /// IAudioSessionControl pointer.
 /// </summary>
 [GeneratedComInterface, Guid("641DD20B-4D41-49CC-ABA3-174B9477BB08")]
@@ -136,7 +136,7 @@ internal struct PROPERTYKEY
 
 /// <summary>
 /// Callback the device enumerator invokes when an endpoint is added, removed, enabled/disabled/unplugged or becomes the
-/// default for a role. Implemented by ghostrun (see AudioMuter.DeviceSink). The id strings are borrowed.
+/// default for a role. Implemented by ghostspawn (see AudioMuter.DeviceSink). The id strings are borrowed.
 /// </summary>
 [GeneratedComInterface, Guid("7991EEC9-7E89-4D85-8390-6C703CEC60C0")]
 internal partial interface IMMNotificationClient

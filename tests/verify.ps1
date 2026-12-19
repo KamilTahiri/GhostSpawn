@@ -1,16 +1,16 @@
-﻿# End-to-end check: runs a GUI app through ghostrun and verifies that
-#  - its process exists while ghostrun runs,
+﻿# End-to-end check: runs a GUI app through ghostspawn and verifies that
+#  - its process exists while ghostspawn runs,
 #  - none of its windows are on the visible (Default) desktop and it never became the foreground window,
-#  - after the timeout ghostrun exits with 124 and no process of the app is left.
+#  - after the timeout ghostspawn exits with 124 and no process of the app is left.
 param(
-    [string]$Exe = "$PSScriptRoot\..\GhostRun\bin\Release\net10.0\win-x64\ghostrun.exe",
+    [string]$Exe = "$PSScriptRoot\..\GhostSpawn\bin\Release\net10.0\win-x64\ghostspawn.exe",
     [string]$App = 'notepad.exe',
     [string]$ProcessName = 'notepad',
     [int]$Timeout = 5,
     [string[]]$Extra = @('--wait-all')
 )
 $ErrorActionPreference = 'Stop'
-$env:GHOSTRUN_NO_TRAY = '1'   # no notification-area icon for these runs (tray-test.ps1 covers it)
+$env:GHOSTSPAWN_NO_TRAY = '1'   # no notification-area icon for these runs (tray-test.ps1 covers it)
 
 Add-Type @'
 using System; using System.Runtime.InteropServices; using System.Collections.Generic;
@@ -31,7 +31,7 @@ public static class W {
 
 $before = @(Get-Process $ProcessName -ErrorAction SilentlyContinue).Id
 $fgBefore = [W]::GetForegroundWindow()
-$err = Join-Path ([IO.Path]::GetTempPath()) "ghostrun_verify_$PID.txt"
+$err = Join-Path ([IO.Path]::GetTempPath()) "ghostspawn_verify_$PID.txt"
 
 $args_ = @('--verbose', '--timeout', "$Timeout") + $Extra + @('--', $App)
 $p = Start-Process $Exe -ArgumentList $args_ -NoNewWindow -PassThru -RedirectStandardError $err
@@ -43,7 +43,7 @@ $onDefault = [W]::PidsWithWindows() | Where-Object { $new.Id -contains $_ }
 $fgDuring = [W]::GetForegroundWindow()
 
 $p.WaitForExit()
-# Only the processes that ran under ghostrun count (a Notepad the user opens meanwhile does not). A terminated
+# Only the processes that ran under ghostspawn count (a Notepad the user opens meanwhile does not). A terminated
 # process can stay listed briefly while Windows tears it down, so poll for up to 3 s instead of one fixed wait.
 $ranIds = @($new.Id)
 $deadline = [DateTime]::UtcNow.AddSeconds(3)
@@ -56,11 +56,11 @@ Get-Content $err | ForEach-Object { "  $_" }
 Remove-Item $err -ErrorAction SilentlyContinue
 
 $checks = [ordered]@{
-    "process ran under ghostrun ($($new.Id -join ','))"   = $new.Count -gt 0
+    "process ran under ghostspawn ($($new.Id -join ','))"   = $new.Count -gt 0
     'no window on the visible desktop'                     = @($onDefault).Count -eq 0
     # Only focus moving TO the wrapped app counts; the user switching between their own windows does not.
     "focus not taken by the app (foreground: $([W]::Describe($fgBefore)) -> $([W]::Describe($fgDuring)))" = $new.Id -notcontains [W]::FgPid($fgDuring)
-    "ghostrun exit code 124 (got $($p.ExitCode))"          = $p.ExitCode -eq 124
+    "ghostspawn exit code 124 (got $($p.ExitCode))"          = $p.ExitCode -eq 124
     "no process left afterwards$(if ($left.Count) { ' (still there: ' + ($left.Id -join ',') + ')' })" = $left.Count -eq 0
 }
 $failed = 0

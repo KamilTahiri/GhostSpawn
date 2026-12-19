@@ -1,19 +1,19 @@
 # The already-running and likely-handoff warnings. Exit code = number of failed checks.
-#  - A copy of a (non-shell) app runs outside ghostrun: a run of the same exe warns "already-running" with that PID,
-#    and GHOSTRUN_NO_INSTANCE_WARNING=1 silences it.
+#  - A copy of a (non-shell) app runs outside ghostspawn: a run of the same exe warns "already-running" with that PID,
+#    and GHOSTSPAWN_NO_INSTANCE_WARNING=1 silences it.
 #  - likely-handoff: given only when the main process exits with 0 within 10 s and no window of the job appeared
 #    (not for a run that showed a window, exited non-zero, or ran longer).
 #  - Shells and runtimes (powershell.exe, cmd.exe) never warn, though copies of them always run.
-#  - Two parallel ghostrun runs of the same exe, nothing outside: neither warns about the other.
+#  - Two parallel ghostspawn runs of the same exe, nothing outside: neither warns about the other.
 # Every app here is a test probe without a window on the visible desktop; the outside copies are console processes
 # started hidden.
 param(
-    [string]$Exe = "$PSScriptRoot\..\GhostRun\bin\Release\net10.0\win-x64\ghostrun.exe"
+    [string]$Exe = "$PSScriptRoot\..\GhostSpawn\bin\Release\net10.0\win-x64\ghostspawn.exe"
 )
 $ErrorActionPreference = 'Continue'
-$env:GHOSTRUN_NO_TRAY = '1'   # no notification-area icon for these runs (tray-test.ps1 covers it)
+$env:GHOSTSPAWN_NO_TRAY = '1'   # no notification-area icon for these runs (tray-test.ps1 covers it)
 $Exe = (Resolve-Path $Exe).Path
-$work = Join-Path ([IO.Path]::GetTempPath()) "ghostrun-instance-$PID"
+$work = Join-Path ([IO.Path]::GetTempPath()) "ghostspawn-instance-$PID"
 New-Item -ItemType Directory -Force $work | Out-Null
 $failed = 0
 function Check($ok, $text) { if ($ok) { "PASS $text" } else { "FAIL $text"; $script:failed++ } }
@@ -24,7 +24,7 @@ Add-Type -Path "$PSScriptRoot\fixtures\InstanceProbe.cs" -OutputAssembly $probe 
 $probeRx = [regex]::Escape($probe)
 
 $n = 0
-# Runs ghostrun to the end; returns its exit code and stderr lines.
+# Runs ghostspawn to the end; returns its exit code and stderr lines.
 function Invoke-Ghost([string[]]$ghostArgs, [string[]]$command) {
     $script:n++
     $err = Join-Path $work "run$script:n.txt"
@@ -32,13 +32,13 @@ function Invoke-Ghost([string[]]$ghostArgs, [string[]]$command) {
         -RedirectStandardError $err -RedirectStandardOutput "$err.out"
     [pscustomobject]@{ Code = $p.ExitCode; Err = @(Get-Content $err -ErrorAction SilentlyContinue) }
 }
-function Warned($run, [string]$kind) { @($run.Err | Where-Object { $_ -match "^ghostrun: warning: $kind " }) }
+function Warned($run, [string]$kind) { @($run.Err | Where-Object { $_ -match "^ghostspawn: warning: $kind " }) }
 function Start-Hidden([string]$file, [string[]]$arguments) {
     Start-Process $file -ArgumentList $arguments -WindowStyle Hidden -PassThru
 }
 
 try {
-    # --- A copy outside ghostrun ----------------------------------------------------------------------------------
+    # --- A copy outside ghostspawn ----------------------------------------------------------------------------------
     $outside = Start-Hidden $probe @('sleep', '120')
     Start-Sleep -Milliseconds 500
 
@@ -65,18 +65,18 @@ try {
     $r = Invoke-Ghost @('-t', '3') @("`"$probe`"", 'sleep', '10')
     Check ((Warned $r 'already-running').Count -eq 1 -and (Warned $r 'likely-handoff').Count -eq 0 -and $r.Code -eq 124) "timeout: no likely-handoff (exit code $($r.Code))"
 
-    $env:GHOSTRUN_NO_INSTANCE_WARNING = '1'
+    $env:GHOSTSPAWN_NO_INSTANCE_WARNING = '1'
     try { $r = Invoke-Ghost @('-t', '20') @("`"$probe`"", 'sleep', '1') }
-    finally { Remove-Item Env:\GHOSTRUN_NO_INSTANCE_WARNING }
-    Check (@($r.Err | Where-Object { $_ -match '^ghostrun: warning:' }).Count -eq 0) "GHOSTRUN_NO_INSTANCE_WARNING=1: no warning"
+    finally { Remove-Item Env:\GHOSTSPAWN_NO_INSTANCE_WARNING }
+    Check (@($r.Err | Where-Object { $_ -match '^ghostspawn: warning:' }).Count -eq 0) "GHOSTSPAWN_NO_INSTANCE_WARNING=1: no warning"
 
     $r = Invoke-Ghost @('-v', '-t', '20') @("`"$probe`"", 'sleep', '1')
-    Check ((Warned $r 'already-running').Count -eq 1) "-v: the warning is still a plain 'ghostrun: warning:' line"
+    Check ((Warned $r 'already-running').Count -eq 1) "-v: the warning is still a plain 'ghostspawn: warning:' line"
 
     Stop-Process -Id $outside.Id -Force -ErrorAction SilentlyContinue
     $outside.WaitForExit(5000) | Out-Null
     $r = Invoke-Ghost @('-t', '20') @("`"$probe`"", 'sleep', '1')
-    Check (@($r.Err | Where-Object { $_ -match '^ghostrun: warning:' }).Count -eq 0) "no copy outside: no warning"
+    Check (@($r.Err | Where-Object { $_ -match '^ghostspawn: warning:' }).Count -eq 0) "no copy outside: no warning"
 
     # --- Shells and runtimes are skipped ----------------------------------------------------------------------------
     $ps = (Get-Command powershell.exe).Source
@@ -85,9 +85,9 @@ try {
     $cmdOutside = Start-Hidden $cmd @('/c', 'ping -n 60 127.0.0.1 >nul')
     Start-Sleep -Milliseconds 500
     $r = Invoke-Ghost @('-t', '20') @("`"$ps`"", '-NoProfile', '-Command', 'exit 0')
-    Check (@($r.Err | Where-Object { $_ -match '^ghostrun: warning:' }).Count -eq 0 -and $r.Code -eq 0) "powershell.exe (a copy runs outside): no warning"
+    Check (@($r.Err | Where-Object { $_ -match '^ghostspawn: warning:' }).Count -eq 0 -and $r.Code -eq 0) "powershell.exe (a copy runs outside): no warning"
     $r = Invoke-Ghost @('-t', '20') @("`"$cmd`"", '/c', 'exit 0')
-    Check (@($r.Err | Where-Object { $_ -match '^ghostrun: warning:' }).Count -eq 0 -and $r.Code -eq 0) "cmd.exe (a copy runs outside): no warning"
+    Check (@($r.Err | Where-Object { $_ -match '^ghostspawn: warning:' }).Count -eq 0 -and $r.Code -eq 0) "cmd.exe (a copy runs outside): no warning"
     Stop-Process -Id $psOutside.Id, $cmdOutside.Id -Force -ErrorAction SilentlyContinue
 
     # --- Parallel runs of the same exe, nothing outside ---------------------------------------------------------------
@@ -98,7 +98,7 @@ try {
     $b = Start-Process $Exe -ArgumentList @('-t', '20', '--', "`"$probe`"", 'sleep', '2') -NoNewWindow -PassThru `
         -RedirectStandardError $errB -RedirectStandardOutput "$errB.out"
     $a.WaitForExit(); $b.WaitForExit()
-    $all = @(Get-Content $errA, $errB -ErrorAction SilentlyContinue | Where-Object { $_ -match '^ghostrun: warning:' })
+    $all = @(Get-Content $errA, $errB -ErrorAction SilentlyContinue | Where-Object { $_ -match '^ghostspawn: warning:' })
     $all | ForEach-Object { "  $_" }
     Check ($all.Count -eq 0) "parallel runs of the same exe: neither warns about the other"
 }

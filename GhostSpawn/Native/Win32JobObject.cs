@@ -1,7 +1,7 @@
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
-namespace GhostRun.Native;
+namespace GhostSpawn.Native;
 
 /// <summary>Raw kernel32 Job Object imports and structures.</summary>
 internal static unsafe partial class Win32JobObject

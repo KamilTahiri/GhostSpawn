@@ -1,9 +1,9 @@
 ﻿using System.Buffers.Binary;
 using System.IO.Compression;
-using GhostRun.Native;
-using static GhostRun.Native.Win32Gdi;
+using GhostSpawn.Native;
+using static GhostSpawn.Native.Win32Gdi;
 
-namespace GhostRun;
+namespace GhostSpawn;
 
 /// <summary>
 /// Captures the hidden desktop as it would look on screen: every visible top-level window
@@ -28,7 +28,7 @@ internal static unsafe class Screenshot
         {
             try { result = CaptureOnThisThread(desktop, path, log); }
             catch (Exception ex) { error = ex; }
-        }, maxStackSize: 1 << 20) { IsBackground = true, Name = "ghostrun-screenshot" };
+        }, maxStackSize: 1 << 20) { IsBackground = true, Name = "ghostspawn-screenshot" };
         thread.Start();
         if (!thread.Join(TimeSpan.FromSeconds(20)))
             throw new TimeoutException("screenshot: a window did not respond to PrintWindow within 20 s");

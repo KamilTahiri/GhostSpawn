@@ -1,21 +1,21 @@
-# Parallel ghostrun runs. Exit code = number of failed checks.
+# Parallel ghostspawn runs. Exit code = number of failed checks.
 #  1. Three --screenshot WPF runs at once, each a window of its own colour: every PNG shows only its own window
 #     (each run has its own desktop), DisableHWAcceleration stays 1 until the LAST of them exits, then is restored.
 #  2. Three audio-muted runs of the same exe at once, one hard-killed while the other two still run: the journal stays
 #     valid JSON with every live run's entry, the killed run's watchdog unmutes nothing of the others, and once all
 #     have exited the journal is clean, no watchdog is left and a normal copy of the exe starts unmuted.
 param(
-    [string]$Exe = "$PSScriptRoot\..\GhostRun\bin\Release\net10.0\win-x64\ghostrun.exe",
+    [string]$Exe = "$PSScriptRoot\..\GhostSpawn\bin\Release\net10.0\win-x64\ghostspawn.exe",
     [switch]$KeepImages
 )
 $ErrorActionPreference = 'Continue'
-$env:GHOSTRUN_NO_TRAY = '1'   # no notification-area icon for these runs (tray-test.ps1 covers it)
+$env:GHOSTSPAWN_NO_TRAY = '1'   # no notification-area icon for these runs (tray-test.ps1 covers it)
 Add-Type -AssemblyName System.Drawing
 Add-Type -Path "$PSScriptRoot\AudioSessions.cs"
 $Exe = (Resolve-Path $Exe).Path
-$work = Join-Path ([IO.Path]::GetTempPath()) "ghostrun-parallel-$PID"
+$work = Join-Path ([IO.Path]::GetTempPath()) "ghostspawn-parallel-$PID"
 New-Item -ItemType Directory -Force $work | Out-Null
-$home_ = Join-Path $env:USERPROFILE '.ghostrun'
+$home_ = Join-Path $env:USERPROFILE '.ghostspawn'
 $failed = 0
 function Check($ok, $text) { if ($ok) { "PASS $text" } else { "FAIL $text"; $script:failed++ } }
 
@@ -44,13 +44,13 @@ function Count-Colors([string]$png, [int[]]$colors) {
         $bmp.UnlockBits($data)
     }
     finally { $bmp.Dispose() }
-    $n = [GhostRunTests.Pixels]::Count($bytes, $colors)
+    $n = [GhostSpawnTests.Pixels]::Count($bytes, $colors)
     $count = @{}; for ($i = 0; $i -lt $colors.Count; $i++) { $count[$colors[$i]] = $n[$i] }
     $count
 }
 # A per-pixel loop in PowerShell takes ~10 s per full-screen PNG; this takes milliseconds.
 Add-Type @'
-namespace GhostRunTests {
+namespace GhostSpawnTests {
   public static class Pixels {
     public static int[] Count(byte[] bgra, int[] colors) {
       var n = new int[colors.Length];
@@ -79,7 +79,7 @@ $runs = @(
 foreach ($r in $runs) {
     $r.Png = Join-Path $work "wpf-$($r.Name).png"; $r.Err = Join-Path $work "wpf-$($r.Name).txt"
     $cmd = @('powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$fixture`"",
-        '-Color', ('#{0:X6}' -f $r.Color), '-Title', "GhostRun-parallel-$($r.Name)", '-Left', $r.Left, '-Top', $r.Top)
+        '-Color', ('#{0:X6}' -f $r.Color), '-Title', "GhostSpawn-parallel-$($r.Name)", '-Left', $r.Left, '-Top', $r.Top)
     $r.Proc = Start-Ghost @('-v', '-t', "$($r.Timeout)", '-s', "`"$($r.Png)`"") $cmd $r.Err
     $null = $r.Proc.Handle
 }
@@ -89,7 +89,7 @@ Check (@($desktops).Count -eq 3 -and @($desktops | Select-Object -Unique).Count 
 # B and C end at ~7 s; A runs until ~14 s.
 $runs[1].Proc.WaitForExit(); $runs[2].Proc.WaitForExit()
 Start-Sleep -Milliseconds 500
-if ($wpfBefore -eq 1) { 'SKIP wpf: DisableHWAcceleration is already 1 for this user (ghostrun leaves it alone)' }
+if ($wpfBefore -eq 1) { 'SKIP wpf: DisableHWAcceleration is already 1 for this user (ghostspawn leaves it alone)' }
 else {
     $owners = if (Test-Path $wpfJournal) { @((Get-Content $wpfJournal -Raw | ConvertFrom-Json).owners | ForEach-Object { $_.pid }) } else { @() }
     $aRunning = -not $runs[0].Proc.HasExited
@@ -110,16 +110,16 @@ foreach ($r in $runs) {
     $foreignPx = ($all | Where-Object { $_ -ne $r.Color } | ForEach-Object { $count[$_] } | Measure-Object -Sum).Sum
     Check ($own -gt 100000) ("screenshot $($r.Name): own window #{0:X6} captured ({1} exact pixels)" -f $r.Color, $own)
     Check ($foreignPx -eq 0) "screenshot $($r.Name): no pixel of the other runs' windows ($($foreign -join ', '))"
-    $titles = @(Get-Content $r.Err | Where-Object { $_ -match '^\[ghostrun\] screenshot: keep ' })
-    Check (@($titles | Where-Object { $_ -match 'GhostRun-parallel-' -and $_ -notmatch "GhostRun-parallel-$($r.Name)" }).Count -eq 0) "screenshot $($r.Name): composited only its own window"
+    $titles = @(Get-Content $r.Err | Where-Object { $_ -match '^\[ghostspawn\] screenshot: keep ' })
+    Check (@($titles | Where-Object { $_ -match 'GhostSpawn-parallel-' -and $_ -notmatch "GhostSpawn-parallel-$($r.Name)" }).Count -eq 0) "screenshot $($r.Name): composited only its own window"
 }
 
 # --- 2. parallel audio-muted runs, one hard-killed -------------------------------------------------------------
 $journal = Join-Path $home_ 'audio-journal.json'
 $silence = (Resolve-Path "$PSScriptRoot\fixtures\play-silence.ps1").Path
-function MuteOf([uint32]$procId) { @([GhostRunTests.AudioSessions]::List() | Where-Object { $_.Pid -eq $procId } | ForEach-Object { $_.Muted }) }
+function MuteOf([uint32]$procId) { @([GhostSpawnTests.AudioSessions]::List() | Where-Object { $_.Pid -eq $procId } | ForEach-Object { $_.Muted }) }
 function Wait-Muted([uint32]$procId) { for ($i = 0; $i -lt 80; $i++) { $m = MuteOf $procId; if ($m -contains $true) { return $m }; Start-Sleep -Milliseconds 50 }; @() }
-function Watchdogs { @(Get-CimInstance Win32_Process -Filter "Name='ghostrun.exe'" | Where-Object { $_.CommandLine -match '--watchdog' }) }
+function Watchdogs { @(Get-CimInstance Win32_Process -Filter "Name='ghostspawn.exe'" | Where-Object { $_.CommandLine -match '--watchdog' }) }
 function JournalPids { if (Test-Path $journal) { @((Get-Content $journal -Raw | ConvertFrom-Json).entries | ForEach-Object { $_.pid }) } else { @() } }
 
 $audio = @(
@@ -156,7 +156,7 @@ while ($sw.ElapsedMilliseconds -lt 2000) {
 Check ($reads -gt 0 -and $bad -eq 0) "journal: $reads concurrent reads, $bad unparsable"
 $pids = JournalPids
 $missing = @($audio | Where-Object { $pids -notcontains $_.Proc.Id } | ForEach-Object { "$($_.Name)=$($_.Proc.Id)" })
-Check ($missing.Count -eq 0) "journal: an entry for every running ghostrun (missing: $($missing -join ', '); journal pids: $($pids -join ','))"
+Check ($missing.Count -eq 0) "journal: an entry for every running ghostspawn (missing: $($missing -join ', '); journal pids: $($pids -join ','))"
 
 $victim = $audio[1]
 Stop-Process -Id $victim.Proc.Id -Force

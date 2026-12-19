@@ -1,6 +1,6 @@
 ﻿using System.Runtime.InteropServices;
 
-namespace GhostRun.Native;
+namespace GhostSpawn.Native;
 
 /// <summary>Raw user32/gdi32/dwmapi imports used to capture windows on the hidden desktop.</summary>
 internal static unsafe partial class Win32Gdi

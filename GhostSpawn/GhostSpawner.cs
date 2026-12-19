@@ -2,11 +2,11 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
-using GhostRun.Native;
+using GhostSpawn.Native;
 
-namespace GhostRun;
+namespace GhostSpawn;
 
-internal sealed record GhostRunOptions(
+internal sealed record GhostSpawnOptions(
     IReadOnlyList<string> Command,
     string? DesktopName,
     TimeSpan? Timeout,
@@ -21,14 +21,14 @@ internal sealed record GhostRunOptions(
 /// Runs a command on a private, never-switched-to desktop inside a kill-on-close Job Object.
 /// Exit code: the child's exit code; 124 on --timeout; 130 on Ctrl+C / Ctrl+Break / console close / a stop from the tray.
 /// </summary>
-internal sealed unsafe class GhostRunner
+internal sealed unsafe class GhostSpawner
 {
     public const int ExitTimeout = 124;
     public const int ExitInterrupted = 130;
 
-    private static GhostRunner? s_current;
+    private static GhostSpawner? s_current;
 
-    private readonly GhostRunOptions _options;
+    private readonly GhostSpawnOptions _options;
     private readonly ManualResetEvent _cancel = new(false);
     private readonly ManualResetEvent _cleanupDone = new(false);
     private readonly object _cleanupLock = new();
@@ -49,18 +49,18 @@ internal sealed unsafe class GhostRunner
     private int? _mainExitCode;          // set once the main process has exited
     private TimeSpan? _mainExitedAfter;  // how long after ResumeThread
     private bool _cleanedUp;
-    private readonly string _jobName = $@"Local\GhostRun.Job.{Environment.ProcessId}.{Guid.NewGuid():N}";
+    private readonly string _jobName = $@"Local\GhostSpawn.Job.{Environment.ProcessId}.{Guid.NewGuid():N}";
     private readonly object _watchdogLock = new();
     private bool _watchdogStarted;
     private EventWaitHandle? _watchdogRelease; // set on a normal shutdown: the watchdog exits (see ReleaseWatchdog)
     private nint _watchdogProcess;
     private uint _watchdogPid;
 
-    public GhostRunner(GhostRunOptions options) => _options = options;
+    public GhostSpawner(GhostSpawnOptions options) => _options = options;
 
     private void Log(string message)
     {
-        if (_options.Verbose) Console.Error.WriteLine($"[ghostrun] {message}");
+        if (_options.Verbose) Console.Error.WriteLine($"[ghostspawn] {message}");
     }
 
     public int Run()
@@ -75,7 +75,7 @@ internal sealed unsafe class GhostRunner
 
             // PID + random part: a desktop outlives its creator while any process still holds a handle to it, so a PID
             // alone could reopen a dead run's desktop, and a parallel run's windows would then bleed into this capture.
-            string desktopName = _options.DesktopName ?? $"GhostRun_{Environment.ProcessId}_{Guid.NewGuid():N}";
+            string desktopName = _options.DesktopName ?? $"GhostSpawn_{Environment.ProcessId}_{Guid.NewGuid():N}";
             _desktop = HiddenDesktop.Create(desktopName);
             Log($"CreateDesktopW(\"{desktopName}\", GENERIC_ALL) -> 0x{_desktop.DangerousHandle:X} ({_desktop.FullName})");
 
@@ -146,8 +146,8 @@ internal sealed unsafe class GhostRunner
             _watchdogStarted = true;
             try
             {
-                string ready = $@"Local\GhostRun.WatchdogReady.{Guid.NewGuid():N}";
-                string release = $@"Local\GhostRun.WatchdogRelease.{Guid.NewGuid():N}";
+                string ready = $@"Local\GhostSpawn.WatchdogReady.{Guid.NewGuid():N}";
+                string release = $@"Local\GhostSpawn.WatchdogRelease.{Guid.NewGuid():N}";
                 using var readyEvent = new EventWaitHandle(false, EventResetMode.ManualReset, ready);
                 _watchdogRelease = new EventWaitHandle(false, EventResetMode.ManualReset, release);
                 string exe = Environment.ProcessPath ?? throw new InvalidOperationException("own path unknown");
@@ -162,16 +162,16 @@ internal sealed unsafe class GhostRunner
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine($"ghostrun: could not start the watchdog ({ex.Message}); if ghostrun is killed, the next run repairs the audio");
+                Console.Error.WriteLine($"ghostspawn: could not start the watchdog ({ex.Message}); if ghostspawn is killed, the next run repairs the audio");
             }
         }
     }
 
     /// <summary>
     /// Normal shutdown, after the job's processes are gone and their audio sessions expired: lets the watchdog exit and
-    /// waits until it has, so that it no longer holds the job's audio sessions. Then ghostrun's own release, right after
-    /// its unmute, is the last one, which makes the audio service apply the unmute before ghostrun returns.
-    /// If ghostrun is killed after this point, the journal entries stay and the next run repairs them.
+    /// waits until it has, so that it no longer holds the job's audio sessions. Then ghostspawn's own release, right after
+    /// its unmute, is the last one, which makes the audio service apply the unmute before ghostspawn returns.
+    /// If ghostspawn is killed after this point, the journal entries stay and the next run repairs them.
     /// </summary>
     private void ReleaseWatchdog()
     {
@@ -273,19 +273,19 @@ internal sealed unsafe class GhostRunner
             int which;
             while ((which = WaitHandle.WaitAny(waits)) != 0)
                 _audio?.RequestMuting(which == 1);
-        }) { IsBackground = true, Name = "ghostrun-audio-control" };
+        }) { IsBackground = true, Name = "ghostspawn-audio-control" };
         _control.Start();
     }
 
     private void OnMutingChanged(bool muted)
     {
         ParallelRuns.UpdateAudio(muted ? "muted" : "unmuted", _options.Verbose ? Log : null);
-        Console.Error.WriteLine(muted ? "ghostrun: audio muted from the tray icon" : "ghostrun: audio unmuted from the tray icon");
+        Console.Error.WriteLine(muted ? "ghostspawn: audio muted from the tray icon" : "ghostspawn: audio unmuted from the tray icon");
     }
 
     private int Stopped()
     {
-        Console.Error.WriteLine("ghostrun: stop requested from the tray icon; ending the command");
+        Console.Error.WriteLine("ghostspawn: stop requested from the tray icon; ending the command");
         return ExitInterrupted;
     }
 
@@ -340,7 +340,7 @@ internal sealed unsafe class GhostRunner
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine($"ghostrun: cleanup error: {ex.Message}");
+                Console.Error.WriteLine($"ghostspawn: cleanup error: {ex.Message}");
                 // Last resort: closing the job handle still kills the tree (KILL_ON_JOB_CLOSE).
                 try { _job?.Terminate(1); } catch { }
                 try { _audio?.RestoreAndStop(); } catch { }
@@ -376,7 +376,7 @@ internal sealed unsafe class GhostRunner
         catch (Exception ex)
         {
             string hint = activeProcesses == 0 ? " (every process had already exited; try --wait-all or --timeout)" : "";
-            Console.Error.WriteLine($"ghostrun: screenshot failed: {ex.Message}{hint}");
+            Console.Error.WriteLine($"ghostspawn: screenshot failed: {ex.Message}{hint}");
         }
     }
 
@@ -403,7 +403,7 @@ internal sealed unsafe class GhostRunner
     [UnmanagedCallersOnly]
     private static int OnConsoleCtrl(uint ctrlType)
     {
-        GhostRunner? runner = s_current;
+        GhostSpawner? runner = s_current;
         if (runner is null) return 0;
 
         runner._cancelReason = ctrlType switch

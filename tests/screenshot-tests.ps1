@@ -1,20 +1,20 @@
-# Screenshot regression tests for ghostrun --screenshot. Exit code = number of failed checks.
+# Screenshot regression tests for ghostspawn --screenshot. Exit code = number of failed checks.
 #  1. Colour accuracy: Edge (temp profile, InPrivate) shows a #FFFFFF page with a #FF0000 square;
 #     the PNG must contain both colours exactly (no dimming, no alpha darkening).
 #  2. Popups: a #0000FF WinForms window with an owned MessageBox; the dialog must be composited on top.
 #  3. Wide WPF window (5 columns, edge markers): nothing cropped or blank, WPF render switch restored.
-#  4. Hard-killed --screenshot run: the next ghostrun run restores the WPF render switch.
+#  4. Hard-killed --screenshot run: the next ghostspawn run restores the WPF render switch.
 param(
-    [string]$Exe = "$PSScriptRoot\..\GhostRun\bin\Release\net10.0\win-x64\ghostrun.exe",
+    [string]$Exe = "$PSScriptRoot\..\GhostSpawn\bin\Release\net10.0\win-x64\ghostspawn.exe",
     [switch]$KeepImages
 )
 # Not 'Stop': in Windows PowerShell 5.1, 2>&1 on a native exe turns every stderr line (Edge logs some)
 # into a terminating error.
 $ErrorActionPreference = 'Continue'
-$env:GHOSTRUN_NO_TRAY = '1'   # no notification-area icon for these runs (tray-test.ps1 covers it)
+$env:GHOSTSPAWN_NO_TRAY = '1'   # no notification-area icon for these runs (tray-test.ps1 covers it)
 Add-Type -AssemblyName System.Drawing
 $Exe = (Resolve-Path $Exe).Path
-$work = Join-Path ([IO.Path]::GetTempPath()) "ghostrun-shot-tests-$PID"
+$work = Join-Path ([IO.Path]::GetTempPath()) "ghostspawn-shot-tests-$PID"
 New-Item -ItemType Directory -Force $work | Out-Null
 $failed = 0
 function Check($ok, $text) { if ($ok) { "PASS $text" } else { "FAIL $text"; $script:failed++ } }
@@ -39,9 +39,9 @@ else {
 # --- 2. popup on top of its parent ----------------------------------------------------------------
 $png = Join-Path $work 'popup.png'
 $log = & $Exe --verbose --timeout 6 --screenshot $png -- powershell -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\fixtures\popup.ps1" 2>&1 | ForEach-Object { "$_" }
-$kept = @($log | Where-Object { $_ -match '^\[ghostrun\] screenshot: keep ' })
+$kept = @($log | Where-Object { $_ -match '^\[ghostspawn\] screenshot: keep ' })
 $iDialog = [array]::IndexOf($kept, ($kept | Where-Object { $_ -match 'class="#32770"' } | Select-Object -First 1))
-$iParent = [array]::IndexOf($kept, ($kept | Where-Object { $_ -match 'title="GhostRun parent"' } | Select-Object -First 1))
+$iParent = [array]::IndexOf($kept, ($kept | Where-Object { $_ -match 'title="GhostSpawn parent"' } | Select-Object -First 1))
 Check ($iDialog -ge 0 -and $iParent -ge 0 -and $iDialog -lt $iParent) 'popup: dialog captured and above its parent in Z-order'
 if (Test-Path $png) {
     & "$PSScriptRoot\check-colors.ps1" -Path $png -Colors '0000FF' | ForEach-Object { "  $_" }
@@ -60,10 +60,10 @@ if (Test-Path $png) {
 
 # --- 3. wide WPF window: every column and both edge markers -------------------------------------
 # Hardware-rendered WPF never reaches a hidden desktop (blank or partial capture, e.g. 2.5 of 5 gallery columns);
-# ghostrun switches WPF to software rendering for --screenshot runs and must put the per-user switch back.
+# ghostspawn switches WPF to software rendering for --screenshot runs and must put the per-user switch back.
 $wpfKey = 'HKCU:\Software\Microsoft\Avalon.Graphics'
 function WpfSwitch { (Get-ItemProperty $wpfKey -ErrorAction SilentlyContinue).DisableHWAcceleration }
-$wpfJournal = Join-Path $env:USERPROFILE '.ghostrun\wpf-render.json'
+$wpfJournal = Join-Path $env:USERPROFILE '.ghostspawn\wpf-render.json'
 $wpfBefore = WpfSwitch
 $wide = "$PSScriptRoot\fixtures\wide-wpf.ps1"
 $png = Join-Path $work 'wide.png'
@@ -84,28 +84,28 @@ if (Test-Path $png) {
 else { Check $false 'wide: PNG written' }
 Check ((WpfSwitch) -eq $wpfBefore -and -not (Test-Path $wpfJournal)) "wide: WPF render switch restored ('$(WpfSwitch)', was '$wpfBefore') and no journal left"
 
-# --- 4. ghostrun hard-killed during a --screenshot run ----------------------------------------------
-if ($wpfBefore -eq 1) { 'SKIP wpf repair: DisableHWAcceleration is already 1 for this user (ghostrun leaves it alone)' }
+# --- 4. ghostspawn hard-killed during a --screenshot run ----------------------------------------------
+if ($wpfBefore -eq 1) { 'SKIP wpf repair: DisableHWAcceleration is already 1 for this user (ghostspawn leaves it alone)' }
 else {
     # 4a. its watchdog restores the switch right away
     $g = Start-Process $Exe -ArgumentList @('-v', '-t', '30', '-s', "`"$work\killed-wd.png`"", '--', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$wide`"") -NoNewWindow -PassThru -RedirectStandardError "$work\kw.err" -RedirectStandardOutput "$work\kw.out"
     for ($i = 0; $i -lt 50 -and -not (Select-String -Path "$work\kw.err" -Pattern 'watchdog pid \d+ started.*ready' -Quiet -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 100 }
     Check ((WpfSwitch) -eq 1 -and (Test-Path $wpfJournal)) 'wpf watchdog: switch set and watchdog ready while the --screenshot run is active'
     Stop-Process -Id $g.Id -Force; Start-Sleep -Milliseconds 1500
-    Check ((WpfSwitch) -eq $wpfBefore -and -not (Test-Path $wpfJournal)) "wpf watchdog: 1.5 s after TerminateProcess(ghostrun) the switch is restored ('$(WpfSwitch)') and the journal removed"
-    Check (@(Get-CimInstance Win32_Process -Filter "Name='ghostrun.exe'" | Where-Object { $_.CommandLine -match '--watchdog' }).Count -eq 0) 'wpf watchdog: no watchdog process left'
+    Check ((WpfSwitch) -eq $wpfBefore -and -not (Test-Path $wpfJournal)) "wpf watchdog: 1.5 s after TerminateProcess(ghostspawn) the switch is restored ('$(WpfSwitch)') and the journal removed"
+    Check (@(Get-CimInstance Win32_Process -Filter "Name='ghostspawn.exe'" | Where-Object { $_.CommandLine -match '--watchdog' }).Count -eq 0) 'wpf watchdog: no watchdog process left'
 
     # 4b. without a watchdog, the next run repairs the switch
-    $env:GHOSTRUN_NO_WATCHDOG = '1'
+    $env:GHOSTSPAWN_NO_WATCHDOG = '1'
     $g = Start-Process $Exe -ArgumentList @('-t', '30', '-s', "`"$work\killed.png`"", '--', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$wide`"") -NoNewWindow -PassThru -RedirectStandardError "$work\k.err" -RedirectStandardOutput "$work\k.out"
     for ($i = 0; $i -lt 50 -and (WpfSwitch) -ne 1; $i++) { Start-Sleep -Milliseconds 100 }
     Check ((WpfSwitch) -eq 1) 'wpf repair: switch set while the --screenshot run is active'
     Stop-Process -Id $g.Id -Force; Start-Sleep -Milliseconds 500
-    Remove-Item Env:GHOSTRUN_NO_WATCHDOG
-    Check ((WpfSwitch) -eq 1 -and (Test-Path $wpfJournal)) 'wpf repair: after TerminateProcess(ghostrun) the switch is still set and the journal exists'
+    Remove-Item Env:GHOSTSPAWN_NO_WATCHDOG
+    Check ((WpfSwitch) -eq 1 -and (Test-Path $wpfJournal)) 'wpf repair: after TerminateProcess(ghostspawn) the switch is still set and the journal exists'
     $log = & $Exe --verbose --timeout 2 -- cmd /c exit 0 2>&1 | ForEach-Object { "$_" }
     $log | Where-Object { $_ -match 'wpf:' } | ForEach-Object { "  $_" }
-    Check ((WpfSwitch) -eq $wpfBefore -and -not (Test-Path $wpfJournal)) "wpf repair: next ghostrun run restored the switch ('$(WpfSwitch)') and removed the journal"
+    Check ((WpfSwitch) -eq $wpfBefore -and -not (Test-Path $wpfJournal)) "wpf repair: next ghostspawn run restored the switch ('$(WpfSwitch)') and removed the journal"
 }
 
 if ($KeepImages) { "images kept in $work" } else { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }

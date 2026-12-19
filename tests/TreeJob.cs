@@ -4,7 +4,7 @@
 using System;
 using System.Runtime.InteropServices;
 
-namespace GhostRunTests
+namespace GhostSpawnTests
 {
     public sealed class TreeJob : IDisposable
     {
@@ -56,7 +56,7 @@ namespace GhostRunTests
 
         IntPtr _job;
 
-        /// <param name="allowBreakaway">JOB_OBJECT_LIMIT_BREAKAWAY_OK: ghostrun's watchdog can then leave the job and
+        /// <param name="allowBreakaway">JOB_OBJECT_LIMIT_BREAKAWAY_OK: ghostspawn's watchdog can then leave the job and
         /// survive the kill. Without it the watchdog is inside the job and dies with everything else.</param>
         public TreeJob(bool allowBreakaway)
         {

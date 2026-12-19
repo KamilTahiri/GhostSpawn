@@ -1,6 +1,6 @@
 using System.Runtime.InteropServices;
 
-namespace GhostRun.Native;
+namespace GhostSpawn.Native;
 
 /// <summary>Raw kernel32 process, handle and console imports.</summary>
 internal static unsafe partial class Win32Process

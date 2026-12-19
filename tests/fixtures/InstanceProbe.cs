@@ -15,7 +15,7 @@ public static class InstanceProbe
         int seconds = args.Length > 1 ? int.Parse(args[1]) : 2;
         if (mode == "window")
         {
-            var form = new Form { Text = "GhostRun instance probe", Width = 300, Height = 200 };
+            var form = new Form { Text = "GhostSpawn instance probe", Width = 300, Height = 200 };
             var timer = new System.Windows.Forms.Timer { Interval = seconds * 1000 };
             timer.Tick += delegate { timer.Stop(); form.Close(); };
             timer.Start();

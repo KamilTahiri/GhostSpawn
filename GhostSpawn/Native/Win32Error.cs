@@ -1,7 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 
-namespace GhostRun.Native;
+namespace GhostSpawn.Native;
 
 internal static class Win32Error
 {

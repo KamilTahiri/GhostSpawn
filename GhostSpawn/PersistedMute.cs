@@ -5,13 +5,13 @@ using System.Security.AccessControl;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
-namespace GhostRun;
+namespace GhostSpawn;
 
 /// <summary>
 /// The per-app audio state Windows persists, in
 /// <c>HKCU\SOFTWARE\Microsoft\Internet Explorer\LowRegistry\Audio\PolicyConfig\PropertyStore</c>.
 ///
-/// Each subkey's default value is "{endpoint}|{app path}%b{session guid}" (the part after '|' is ghostrun's app key,
+/// Each subkey's default value is "{endpoint}|{app path}%b{session guid}" (the part after '|' is ghostspawn's app key,
 /// see AudioMuter.AppKey); its <c>{219ED5A0-9CBF-4F3A-B927-37C9E5C5F14F}</c> subkey holds serialized PROPVARIANTs:
 /// value <c>5</c> is the mute, a VT_BOOL (bytes 0-1 = 0x000B, bytes 8-9 = VARIANT_BOOL, 0xFFFF = muted).
 ///
@@ -21,7 +21,7 @@ namespace GhostRun;
 ///  * the audio service writes a changed mute ~5 s later, or at once when the session's process dies;
 ///  * once written, clearing it while the muted session keeps running changes neither that session nor the
 ///    registry later on, not even when the process is killed.
-/// That is why ghostrun keeps the persisted value of the apps it mutes at "unmuted" while it runs (see
+/// That is why ghostspawn keeps the persisted value of the apps it mutes at "unmuted" while it runs (see
 /// AudioMuter's guard), and its restore and its watchdog clear it again after the processes are gone.
 ///
 /// Measured on Windows 11 on 2026-12-12 (a later build): value <c>5</c> is never written with a mute any more. The key is
@@ -29,7 +29,7 @@ namespace GhostRun;
 /// the audio service's memory instead, and nothing outside the service can change it there. A session updates it at once
 /// when the session ends (process death, or release of the last reference to an expired session), otherwise ~5 s after a
 /// change. So on this build only a session of the app itself can undo it (see AudioMuter.ReleaseSessions), and clearing
-/// this store is a harmless no-op. Both are kept, so ghostrun works on either kind of build.
+/// this store is a harmless no-op. Both are kept, so ghostspawn works on either kind of build.
 /// </summary>
 internal static partial class PersistedMute
 {
@@ -128,8 +128,8 @@ internal static partial class PersistedMute
         if (appKeys.Count == 0) return true;
         using var watcher = Watcher.TryCreate();
         // Only the service's writes count: clearing a persisted mute (Unmute) rewrites the same key. Measured with an
-        // app Windows had never seen: the service stores its first mute in value 5, ghostrun clears it, and taking that
-        // write for the commit let ghostrun exit before the unmute was in effect (the next copy started muted).
+        // app Windows had never seen: the service stores its first mute in value 5, ghostspawn clears it, and taking that
+        // write for the commit let ghostspawn exit before the unmute was in effect (the next copy started muted).
         long since = Math.Max(sinceUtc.ToFileTimeUtc(), Interlocked.Read(ref _lastOwnWrite) + 1);
         var sw = Stopwatch.StartNew();
         while (true)

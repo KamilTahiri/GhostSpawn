@@ -1,12 +1,12 @@
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 
-namespace GhostRun;
+namespace GhostSpawn;
 
 /// <summary>
-/// Cross-process access to one of ghostrun's JSON journals (audio-journal.json, wpf-render.json). Every ghostrun run
+/// Cross-process access to one of ghostspawn's JSON journals (audio-journal.json, wpf-render.json). Every ghostspawn run
 /// and every watchdog of the user's session reads and writes them, often at the same moment, so:
-///  * all access happens under a named mutex. The names are the ones ghostrun 0.3.x used, so an older ghostrun that
+///  * all access happens under a named mutex. The names are the ones ghostspawn 0.3.x used, so an older ghostspawn that
 ///    is still running during an upgrade keeps serializing with this one. A mutex abandoned by a killed process is
 ///    taken over (its owner died between two consistent states: writes are atomic, so the file is still whole).
 ///    If the mutex cannot be taken in time the operation fails instead of running unlocked, which could lose entries;
@@ -22,9 +22,9 @@ internal static class JournalStore
     private const int IoAttempts = 8;
 
     public static string Folder { get; } =
-        Environment.GetEnvironmentVariable("GHOSTRUN_HOME") is { Length: > 0 } home
+        Environment.GetEnvironmentVariable("GHOSTSPAWN_HOME") is { Length: > 0 } home
             ? home
-            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ghostrun");
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ghostspawn");
 
     /// <summary>Runs <paramref name="action"/> while holding the named mutex. Throws <see cref="TimeoutException"/> if it cannot be taken.</summary>
     public static T WithLock<T>(string mutexName, Func<T> action)
@@ -51,7 +51,7 @@ internal static class JournalStore
         {
             string aside = Path.ChangeExtension(path, $".corrupt-{DateTime.Now:yyyyMMdd-HHmmss}-{Environment.ProcessId}.json");
             Retry(() => { File.Move(path, aside, overwrite: true); return 0; });
-            string message = $"ghostrun: {path} could not be read ({ex.Message}); moved aside to {aside}";
+            string message = $"ghostspawn: {path} could not be read ({ex.Message}); moved aside to {aside}";
             Console.Error.WriteLine(message);
             log?.Invoke(message);
             return null;

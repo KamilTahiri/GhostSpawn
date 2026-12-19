@@ -1,9 +1,9 @@
-# Ctrl+Break and hard-kill tests: ghostrun runs Notepad (with --wait-all) in its own process group.
-#  - Ctrl+Break: ghostrun exits with 130 and Notepad is gone.
-#  - TerminateProcess(ghostrun): KILL_ON_JOB_CLOSE still kills Notepad.
+# Ctrl+Break and hard-kill tests: ghostspawn runs Notepad (with --wait-all) in its own process group.
+#  - Ctrl+Break: ghostspawn exits with 130 and Notepad is gone.
+#  - TerminateProcess(ghostspawn): KILL_ON_JOB_CLOSE still kills Notepad.
 # Exit code = number of failed checks.
-param([string]$Exe = "$PSScriptRoot\..\GhostRun\bin\Release\net10.0\win-x64\ghostrun.exe")
-$env:GHOSTRUN_NO_TRAY = '1'   # no notification-area icon for these runs (tray-test.ps1 covers it)
+param([string]$Exe = "$PSScriptRoot\..\GhostSpawn\bin\Release\net10.0\win-x64\ghostspawn.exe")
+$env:GHOSTSPAWN_NO_TRAY = '1'   # no notification-area icon for these runs (tray-test.ps1 covers it)
 $Exe = (Resolve-Path $Exe).Path
 Add-Type @'
 using System; using System.Runtime.InteropServices;
@@ -38,5 +38,5 @@ Start-Sleep 2
 $running = New-Notepads $before
 Stop-Process -Id $pi.pid -Force
 Start-Sleep -Milliseconds 500
-Check ($running -gt 0 -and (New-Notepads $before) -eq 0) "hard kill of ghostrun: notepad running before: $running, left after: $(New-Notepads $before)"
+Check ($running -gt 0 -and (New-Notepads $before) -eq 0) "hard kill of ghostspawn: notepad running before: $running, left after: $(New-Notepads $before)"
 exit $failed

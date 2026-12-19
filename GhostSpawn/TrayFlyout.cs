@@ -1,9 +1,9 @@
 using System.Diagnostics;
-using GhostRun.Native;
-using static GhostRun.Native.Win32Flyout;
-using static GhostRun.Native.Win32Tray;
+using GhostSpawn.Native;
+using static GhostSpawn.Native.Win32Flyout;
+using static GhostSpawn.Native.Win32Tray;
 
-namespace GhostRun;
+namespace GhostSpawn;
 
 /// <summary>
 /// The tray icon's flyout: a borderless popup (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_TOPMOST), pure Win32 + GDI/GDI+, with
@@ -90,8 +90,8 @@ internal static unsafe class TrayFlyout
         int top = s_above ? anchor.Top - gap - h : Math.Min(anchor.Bottom + gap, work.Bottom - h);
         s_anchorEdge = s_above ? top + h : top;
 
-        fixed (char* cls = "GhostRunTrayFlyout")
-        fixed (char* title = "GhostRun")
+        fixed (char* cls = "GhostSpawnTrayFlyout")
+        fixed (char* title = "GhostSpawn")
             s_hwnd = CreateWindowEx(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, cls, title, WS_POPUP, left, top, w, h, owner, 0, GetModuleHandle(0), 0);
         if (s_hwnd == 0) { TrayIcon.Log($"flyout: CreateWindowExW failed ({System.Runtime.InteropServices.Marshal.GetLastPInvokeError()})"); return; }
 
@@ -118,7 +118,7 @@ internal static unsafe class TrayFlyout
     private static void EnsureClass()
     {
         if (s_classRegistered) return;
-        fixed (char* cls = "GhostRunTrayFlyout")
+        fixed (char* cls = "GhostSpawnTrayFlyout")
         {
             var wc = new WNDCLASSEXW
             {
@@ -206,7 +206,7 @@ internal static unsafe class TrayFlyout
 
     // ---- state ------------------------------------------------------------------------------------------------------
 
-    /// <summary>Muted, unmuted, or null when the run does not publish its audio state (an older ghostrun).</summary>
+    /// <summary>Muted, unmuted, or null when the run does not publish its audio state (an older ghostspawn).</summary>
     private static bool? IsMuted(ParallelRuns.RunInfo run)
     {
         bool? published = run.Audio switch { "muted" => true, "unmuted" => false, _ => null };
@@ -227,7 +227,7 @@ internal static unsafe class TrayFlyout
         _ => false,
     };
 
-    private static string Name(ParallelRuns.RunInfo r) => r.Command.Length > 0 ? r.Command : $"ghostrun pid {r.OwnerPid}";
+    private static string Name(ParallelRuns.RunInfo r) => r.Command.Length > 0 ? r.Command : $"ghostspawn pid {r.OwnerPid}";
 
     private static string Detail(int i)
     {
@@ -243,7 +243,7 @@ internal static unsafe class TrayFlyout
     /// <summary>The window text: what the flyout shows, one line per run (read by tests and assistive tools).</summary>
     private static void UpdateText()
     {
-        var lines = new List<string> { $"GhostRun — {s_rows.Count} running" };
+        var lines = new List<string> { $"GhostSpawn — {s_rows.Count} running" };
         for (int i = 0; i < s_rows.Count; i++)
         {
             var r = s_rows[i];
@@ -533,7 +533,7 @@ internal static unsafe class TrayFlyout
     {
         SetBkMode(hdc, TRANSPARENT);
         var header = new RECT { Left = S(Pad + 12), Top = S(Pad), Right = S(Width - Pad - 12), Bottom = S(Pad + HeaderH) };
-        Text(hdc, s_fontBold, $"GhostRun — {s_rows.Count} running", header, Palette.Secondary, DT_LEFT);
+        Text(hdc, s_fontBold, $"GhostSpawn — {s_rows.Count} running", header, Palette.Secondary, DT_LEFT);
 
         for (int i = 0; i < s_rows.Count; i++)
         {

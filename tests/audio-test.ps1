@@ -1,26 +1,26 @@
-# Audio muting tests for ghostrun. Exit code = number of failed checks.
+# Audio muting tests for ghostspawn. Exit code = number of failed checks.
 # The app under test is a tiny console exe compiled at the start (tests\fixtures\SilencePlayer.cs): it loops a SILENT
 # wav, so it creates a real audio session, but nothing is audible. Each section runs its own copy of it under a unique
 # name (<section>_<guid>.exe): Windows remembers the mute per executable path, and on Windows 11 26200 the audio
 # service updates that state asynchronously, so sections sharing one exe inherited each other's late updates.
 # The MessageBox probe at the end (-MessageBoxProbe) plays one Windows error sound.
 param(
-    [string]$Exe = "$PSScriptRoot\..\GhostRun\bin\Release\net10.0\win-x64\ghostrun.exe",
+    [string]$Exe = "$PSScriptRoot\..\GhostSpawn\bin\Release\net10.0\win-x64\ghostspawn.exe",
     [switch]$MessageBoxProbe,
     [switch]$SkipConcurrent   # skip section 4 (two copies of the same exe, ~1 min)
 )
 $ErrorActionPreference = 'Continue'
-$env:GHOSTRUN_NO_TRAY = '1'   # no notification-area icon for these runs (tray-test.ps1 covers it)
+$env:GHOSTSPAWN_NO_TRAY = '1'   # no notification-area icon for these runs (tray-test.ps1 covers it)
 Add-Type -Path "$PSScriptRoot\AudioSessions.cs"
 $Exe = (Resolve-Path $Exe).Path
 $failed = 0
 function Check($ok, $text) { if ($ok) { "PASS $text" } else { "FAIL $text"; $script:failed++ } }
-function Sessions { [GhostRunTests.AudioSessions]::List() }
+function Sessions { [GhostSpawnTests.AudioSessions]::List() }
 function MuteOf([uint32]$procId) { @(Sessions | Where-Object { $_.Pid -eq $procId } | ForEach-Object { $_.Muted }) }
 
 # The app under test: compiled once, copied to a unique name per section (New-App). $App is the current section's
-# copy, $AppName its file name (what ghostrun's journal and log use), $AppRx that name as a regex.
-$appDir = Join-Path ([IO.Path]::GetTempPath()) "ghostrun-audio-apps-$PID"
+# copy, $AppName its file name (what ghostspawn's journal and log use), $AppRx that name as a regex.
+$appDir = Join-Path ([IO.Path]::GetTempPath()) "ghostspawn-audio-apps-$PID"
 New-Item -ItemType Directory -Force $appDir | Out-Null
 $player = Join-Path $appDir 'SilencePlayer.exe'
 Add-Type -Path "$PSScriptRoot\fixtures\SilencePlayer.cs" -OutputAssembly $player -OutputType ConsoleApplication
@@ -55,13 +55,13 @@ function ChildPid([string]$errFile) {
     }
 }
 function Normal-Run-Muted {
-    # Run the same exe ($App) normally, outside ghostrun, and report whether its session starts muted.
+    # Run the same exe ($App) normally, outside ghostspawn, and report whether its session starts muted.
     # The session appears 0.3-3 s after the start, depending on load: wait for it, then for the exit.
     $p = Start-Outside 3
     $m = Wait-Session $p.Id; $p.WaitForExit(); return $m
 }
 function Start-Outside([int]$seconds) {
-    # A normal copy of $App playing silence: the user's own copy of the exe ghostrun is running.
+    # A normal copy of $App playing silence: the user's own copy of the exe ghostspawn is running.
     Start-Process $App -ArgumentList "$seconds" -WindowStyle Hidden -PassThru
 }
 function Wait-Session([uint32]$procId) {
@@ -70,7 +70,7 @@ function Wait-Session([uint32]$procId) {
     return @()
 }
 function Wait-Muted([uint32]$procId) {
-    # A session can be seen in the half-millisecond between its creation and ghostrun's mute: wait for the mute
+    # A session can be seen in the half-millisecond between its creation and ghostspawn's mute: wait for the mute
     # (up to 5 s) before judging, and return what was last seen.
     $m = Wait-Session $procId
     for ($i = 0; $i -lt 100 -and $m.Count -and -not ($m -contains $true); $i++) { Start-Sleep -Milliseconds 50; $m = MuteOf $procId }
@@ -78,7 +78,7 @@ function Wait-Muted([uint32]$procId) {
 }
 # Windows persists an app's mute a few seconds after it changes (measured 3-5 s); wait longer than that.
 $PersistMs = 7000
-$tmp = Join-Path ([IO.Path]::GetTempPath()) "ghostrun-audio-$PID"; New-Item -ItemType Directory -Force $tmp | Out-Null
+$tmp = Join-Path ([IO.Path]::GetTempPath()) "ghostspawn-audio-$PID"; New-Item -ItemType Directory -Force $tmp | Out-Null
 
 # Every section below starts with New-App: a copy of the test app under a name Windows has never seen, so it starts
 # with no remembered mute and no state from an earlier section. The finally block at the end removes the copies.
@@ -107,11 +107,11 @@ Check ($m.Count -gt 0 -and -not ($m -contains $true)) "--allow-audio: session of
 $g.WaitForExit()
 
 # --- 2b. live Mute / Unmute (what the tray flyout's toggle does: it sets the run's named events) -------------------
-$runsDir = Join-Path $env:USERPROFILE '.ghostrun\runs'
+$runsDir = Join-Path $env:USERPROFILE '.ghostspawn\runs'
 function RunEntry($proc) { for ($i = 0; $i -lt 50; $i++) { $e = Get-ChildItem $runsDir -Filter "$($proc.Id).*.job" -ErrorAction SilentlyContinue | Select-Object -First 1; if ($e) { return $e }; Start-Sleep -Milliseconds 100 } }
 function Signal($proc, [string]$kind) {
     $e = RunEntry $proc; $h = $null
-    if ($e -and [Threading.EventWaitHandle]::TryOpenExisting("Local\GhostRun.$kind.$($proc.Id).$($e.BaseName.Split('.')[1])", [ref]$h)) { $null = $h.Set(); $h.Dispose(); return $true }
+    if ($e -and [Threading.EventWaitHandle]::TryOpenExisting("Local\GhostSpawn.$kind.$($proc.Id).$($e.BaseName.Split('.')[1])", [ref]$h)) { $null = $h.Set(); $h.Dispose(); return $true }
     return $false
 }
 function InfoAudio($proc) { $e = RunEntry $proc; if ($e) { "$(@(Get-Content ([IO.Path]::ChangeExtension($e.FullName, '.info')) -ErrorAction SilentlyContinue) | Where-Object { $_ -match '^audio=' })" -replace '^audio=' } }
@@ -119,7 +119,7 @@ function Wait-State([uint32]$procId, [bool]$muted) {
     for ($i = 0; $i -lt 60; $i++) { $m = MuteOf $procId; if ($m.Count -and -not ($m -contains (-not $muted))) { return $m }; Start-Sleep -Milliseconds 50 }
     return MuteOf $procId
 }
-function AppInJournal { $j = Join-Path $env:USERPROFILE '.ghostrun\audio-journal.json'; (Test-Path $j) -and ((Get-Content $j -Raw) -match $AppRx) }
+function AppInJournal { $j = Join-Path $env:USERPROFILE '.ghostspawn\audio-journal.json'; (Test-Path $j) -and ((Get-Content $j -Raw) -match $AppRx) }
 
 New-App 'toggle'
 $g = Start-Ghost @('-v', '-t', '30') "$tmp\t1.txt" @('30'); $child = ChildPid "$tmp\t1.txt"
@@ -153,7 +153,7 @@ Check (-not (AppInJournal)) "toggle -a: journal clean after the run"
 $after = Normal-Run-Muted
 Check ($after.Count -gt 0 -and -not ($after -contains $true)) "toggle -a: next normal copy of the app is NOT muted ($($after -join ','))"
 $tlog = @(Get-Content "$tmp\t1.txt", "$tmp\t2.txt")
-$toggles = @($tlog | Where-Object { $_ -match '^ghostrun: audio (un)?muted from the tray icon' }).Count
+$toggles = @($tlog | Where-Object { $_ -match '^ghostspawn: audio (un)?muted from the tray icon' }).Count
 Check ($toggles -eq 5) "toggle: stderr reports each of the 5 toggles ($toggles)"
 
 # --- 2c. a session opened long after the start (a playtest minutes in) is muted by the notification ----------------
@@ -180,17 +180,17 @@ Check (-not (AppInJournal)) "child: journal clean after the run"
 $after = Normal-Run-Muted
 Check ($after.Count -gt 0 -and -not ($after -contains $true)) "child: next normal copy of the app is NOT muted ($($after -join ','))"
 
-# --- 3. ghostrun hard-killed while muted ----------------------------------------------------------------
-$journal = Join-Path $env:USERPROFILE '.ghostrun\audio-journal.json'
+# --- 3. ghostspawn hard-killed while muted ----------------------------------------------------------------
+$journal = Join-Path $env:USERPROFILE '.ghostspawn\audio-journal.json'
 # Apps in the journal: owned entries (format 2) and ownerless leftovers.
 function JournalApps { if (Test-Path $journal) { $j = Get-Content $journal -Raw | ConvertFrom-Json; @($j.apps) + @($j.entries | ForEach-Object { $_.app }) | Where-Object { $_ } } else { @() } }
 function Wait-Log([string]$file, [string]$pattern) {
     for ($i = 0; $i -lt 200 -and -not (Select-String -Path $file -Pattern $pattern -Quiet -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 100 }
 }
-function Watchdogs { @(Get-CimInstance Win32_Process -Filter "Name='ghostrun.exe'" | Where-Object { $_.CommandLine -match '--watchdog' }) }
+function Watchdogs { @(Get-CimInstance Win32_Process -Filter "Name='ghostspawn.exe'" | Where-Object { $_.CommandLine -match '--watchdog' }) }
 New-App '3a'
 
-# 3a. the watchdog undoes the mute right away, without another ghostrun run
+# 3a. the watchdog undoes the mute right away, without another ghostspawn run
 $g = Start-Ghost @('-v', '-t', '20') "$tmp\3.txt"; $child = ChildPid "$tmp\3.txt"
 Wait-Log "$tmp\3.txt" 'watchdog pid \d+ started'   # it starts right after the mute is journaled
 $wdLine = Select-String -Path "$tmp\3.txt" -Pattern 'watchdog pid (\d+) started.*' | Select-Object -First 1
@@ -207,57 +207,57 @@ $m = Normal-Run-Muted
 # late commits of an earlier section's state made it fail in about 2 of 10.)
 Check ($m.Count -gt 0 -and -not ($m -contains $true)) "watchdog (force-kill): a normal copy of the app started after the watchdog finished is NOT muted ($($m -join ','))"
 Check ($wdPid -gt 0 -and -not (Get-Process -Id $wdPid -ErrorAction SilentlyContinue)) "watchdog: pid $wdPid has exited"
-Check ((Watchdogs).Count -eq 0) "watchdog: no ghostrun --watchdog process left ($((Watchdogs).ProcessId -join ','))"
+Check ((Watchdogs).Count -eq 0) "watchdog: no ghostspawn --watchdog process left ($((Watchdogs).ProcessId -join ','))"
 Check (-not (Get-Process -Id $child -ErrorAction SilentlyContinue)) "watchdog: the wrapped pid $child was killed too"
-$wdLog = Join-Path $env:USERPROFILE '.ghostrun\watchdog.log'
+$wdLog = Join-Path $env:USERPROFILE '.ghostspawn\watchdog.log'
 if (Test-Path $wdLog) { Get-Content $wdLog -Tail 4 | ForEach-Object { "  $_" } }
 
-# 3b. a clean exit leaves the watchdog nothing to do: it exits with ghostrun
+# 3b. a clean exit leaves the watchdog nothing to do: it exits with ghostspawn
 New-App '3b'
 $g = Start-Ghost @('-v', '-t', '3') "$tmp\3b.txt"; $null = ChildPid "$tmp\3b.txt"; $g.WaitForExit()
 for ($i = 0; $i -lt 50 -and (Watchdogs).Count -gt 0; $i++) { Start-Sleep -Milliseconds 100 }   # up to 5 s
-Check ((Watchdogs).Count -eq 0) "watchdog: exits together with a ghostrun that exits normally"
+Check ((Watchdogs).Count -eq 0) "watchdog: exits together with a ghostspawn that exits normally"
 
-# 3c. without a watchdog (GHOSTRUN_NO_WATCHDOG=1), the next ghostrun run repairs the leftover
+# 3c. without a watchdog (GHOSTSPAWN_NO_WATCHDOG=1), the next ghostspawn run repairs the leftover
 New-App '3c'
-$env:GHOSTRUN_NO_WATCHDOG = '1'
+$env:GHOSTSPAWN_NO_WATCHDOG = '1'
 $g = Start-Ghost @('-v', '-t', '20') "$tmp\3c.txt"; $child = ChildPid "$tmp\3c.txt"
 Wait-Log "$tmp\3c.txt" "muted session of pid $child "
-Check (Select-String -Path "$tmp\3c.txt" -Pattern "muted session of pid $child " -Quiet) "no watchdog: ghostrun muted pid $child before the kill"
+Check (Select-String -Path "$tmp\3c.txt" -Pattern "muted session of pid $child " -Quiet) "no watchdog: ghostspawn muted pid $child before the kill"
 Start-Sleep -Milliseconds 300
 Stop-Process -Id $g.Id -Force; Start-Sleep -Milliseconds 800
-Remove-Item Env:GHOSTRUN_NO_WATCHDOG
+Remove-Item Env:GHOSTSPAWN_NO_WATCHDOG
 Check (@(JournalApps | Where-Object { $_ -match $AppRx }).Count -gt 0) "no watchdog: journal entry for the app left after the kill"
 # Resolve the (wildcard) folders first: Get-ChildItem -Recurse on a wildcard that matches nothing makes
 # Windows PowerShell walk the whole Packages tree looking for that name.
-$stray = @(Get-Item "$env:LOCALAPPDATA\GhostRun", "$env:LOCALAPPDATA\Packages\*\LocalCache\Local\GhostRun" -ErrorAction SilentlyContinue |
+$stray = @(Get-Item "$env:LOCALAPPDATA\GhostSpawn", "$env:LOCALAPPDATA\Packages\*\LocalCache\Local\GhostSpawn" -ErrorAction SilentlyContinue |
     ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Recurse -File -ErrorAction SilentlyContinue })
 Check ($stray.Count -eq 0) "no watchdog: no journal under %LOCALAPPDATA% (real or MSIX-redirected): $($stray.FullName -join ', ')"
 Start-Sleep -Milliseconds $PersistMs   # Windows persists the mute a few seconds after it changes
 $stuck = Normal-Run-Muted
-"  after TerminateProcess(ghostrun) without a watchdog, a normal copy of the app starts muted: $($stuck -join ',') (expected: the mute persisted)"
+"  after TerminateProcess(ghostspawn) without a watchdog, a normal copy of the app starts muted: $($stuck -join ',') (expected: the mute persisted)"
 $g = Start-Ghost @('-v', '-t', '3') "$tmp\4.txt"; $null = ChildPid "$tmp\4.txt"; $g.WaitForExit()
 Get-Content "$tmp\4.txt" | Where-Object { $_ -match 'audio: muted' } | ForEach-Object { "  $_" }
 $healed = Normal-Run-Muted
-Check ($healed.Count -gt 0 -and -not ($healed -contains $true)) "no watchdog: next ghostrun run repaired the leftover mute ($($healed -join ','))"
+Check ($healed.Count -gt 0 -and -not ($healed -contains $true)) "no watchdog: next ghostspawn run repaired the leftover mute ($($healed -join ','))"
 # Only this test's entry: the journal may also hold real leftovers of the user's own killed runs.
 Check (@(JournalApps | Where-Object { $_ -match $AppRx }).Count -eq 0) "no watchdog: the app's entry removed from the journal after the repair"
 
-# 3d. true tree-kill, as an AI agent's tool timeout does it: the agent's Job Object holding ghostrun, the wrapped app
+# 3d. true tree-kill, as an AI agent's tool timeout does it: the agent's Job Object holding ghostspawn, the wrapped app
 # (and the watchdog, where the job forbids breakaway) is terminated at once, after Windows has persisted the mute.
 #
-# Where Windows keeps the mute a new session of the app starts with depends on the build (see GhostRun\PersistedMute.cs):
-#  * older Windows 11 builds: the registry (PropertyStore value 5), which ghostrun keeps at "unmuted" while it runs;
+# Where Windows keeps the mute a new session of the app starts with depends on the build (see GhostSpawn\PersistedMute.cs):
+#  * older Windows 11 builds: the registry (PropertyStore value 5), which ghostspawn keeps at "unmuted" while it runs;
 #  * builds measured from 2026-12-12: the audio service's memory. A process that dies muted is recorded as muted at
 #    once, and only a session of the app itself can undo that: the watchdog unmutes the expired session once the
 #    service has expired it, and exits after the service's next commit (~5 s).
 # So with a surviving watchdog, a copy started once the watchdog has exited must be unmuted (waited for as an event,
 # not a delay). When the watchdog dies too, nothing alive can undo it on the newer builds: reported, not asserted;
-# 3e asserts that the next ghostrun run of the app repairs it.
+# 3e asserts that the next ghostspawn run of the app repairs it.
 Add-Type -Path "$PSScriptRoot\TreeJob.cs"
 Add-Type @'
 using System; using System.Diagnostics; using System.Runtime.InteropServices; using System.Threading; using Microsoft.Win32;
-namespace GhostRunTests {
+namespace GhostSpawnTests {
   public static class Store {
     [DllImport("advapi32.dll")] static extern int RegQueryInfoKey(IntPtr h, IntPtr c, IntPtr cc, IntPtr r, IntPtr sk, IntPtr msk, IntPtr mc, IntPtr v, IntPtr mvn, IntPtr mvl, IntPtr sd, out long ft);
     const string Path = @"SOFTWARE\Microsoft\Internet Explorer\LowRegistry\Audio\PolicyConfig\PropertyStore";
@@ -304,7 +304,7 @@ foreach ($breakaway in $true, $false) {
     $tag = if ($breakaway) { 'tree-kill (watchdog breaks away)' } else { 'tree-kill (watchdog dies too)' }
     New-App $tag
     $err = "$tmp\3d-$breakaway.txt"
-    $job = New-Object GhostRunTests.TreeJob $breakaway
+    $job = New-Object GhostSpawnTests.TreeJob $breakaway
     $inner = "`"$Exe`" -v -t 60 -- `"$App`" 60"
     $null = $job.Start("cmd.exe /d /s /c `"$inner 2>`"$err`" >`"$err.out`"`"")
     $child = ChildPid $err
@@ -313,7 +313,7 @@ foreach ($breakaway in $true, $false) {
     if ($breakaway) { Wait-Log $err 'watchdog pid \d+ started' }
     Start-Sleep -Milliseconds $PersistMs   # past the audio service's commit of the mute (~5 s)
     $reg = RegistryMutes
-    Check ($reg.Count -eq 0) "${tag}: no persisted mute in the registry while the app stays muted ($(if ($reg.Count) { $reg -join ', ' } else { 'cleared by ghostrun, or not stored there on this build' }))"
+    Check ($reg.Count -eq 0) "${tag}: no persisted mute in the registry while the app stays muted ($(if ($reg.Count) { $reg -join ', ' } else { 'cleared by ghostspawn, or not stored there on this build' }))"
     Check ((MuteOf $child) -contains $true) "${tag}: the wrapped app is still muted after that ($((MuteOf $child) -join ','))"
     $job.Terminate()                 # every process in the job at once
     if ($breakaway) {
@@ -329,56 +329,56 @@ foreach ($breakaway in $true, $false) {
         $p = Start-Outside 4
         $m = Wait-Session $p.Id
         "  INFO ${tag}: a normal copy of the app started right after the kill is muted=$($m -join ',') " +
-            "(older builds: False, via the registry guard; in-memory builds: True until the next ghostrun run of the app, see 3e)"
-        Check ((Watchdogs).Count -eq 0) "${tag}: no ghostrun --watchdog process left ($((Watchdogs).ProcessId -join ','))"
+            "(older builds: False, via the registry guard; in-memory builds: True until the next ghostspawn run of the app, see 3e)"
+        Check ((Watchdogs).Count -eq 0) "${tag}: no ghostspawn --watchdog process left ($((Watchdogs).ProcessId -join ','))"
     }
     $p.WaitForExit(); $job.Dispose()
     Check (-not (Get-Process -Id $child -ErrorAction SilentlyContinue)) "${tag}: wrapped pid $child was killed with the job"
 }
-# 3e. The next ghostrun run of the app repairs what a tree-kill without a watchdog left: its journal entry, and on
+# 3e. The next ghostspawn run of the app repairs what a tree-kill without a watchdog left: its journal entry, and on
 # in-memory builds the mute itself (it unmutes its own expired session after the service has expired it).
 $g = Start-Ghost @('-v', '-t', '3') "$tmp\3e.txt"; $null = ChildPid "$tmp\3e.txt"; $g.WaitForExit()
 $exited = [DateTime]::UtcNow
 Get-Content "$tmp\3e.txt" | Where-Object { $_ -match 'audio: (muted|waited|the audio|no commit|restored)|released' } | ForEach-Object { "  $_" }
-Check (@(JournalApps | Where-Object { $_ -match $AppRx }).Count -eq 0) "tree-kill: the next ghostrun run cleaned the journal"
+Check (@(JournalApps | Where-Object { $_ -match $AppRx }).Count -eq 0) "tree-kill: the next ghostspawn run cleaned the journal"
 # On in-memory builds, the run's unmute of its killed (muted) session reaches new copies at the audio service's next
 # commit, which rewrites the app's PropertyStore entry: wait for that signal (or 8 s if it was applied at once already).
-$committed = [GhostRunTests.Store]::WaitForRewrite($AppName, $exited, 8000)
-"  audio service commit after the repair run: $(if ($committed -ge 0) { "$committed ms after ghostrun exited" } else { 'none within 8 s (applied at once)' })"
+$committed = [GhostSpawnTests.Store]::WaitForRewrite($AppName, $exited, 8000)
+"  audio service commit after the repair run: $(if ($committed -ge 0) { "$committed ms after ghostspawn exited" } else { 'none within 8 s (applied at once)' })"
 $m = Normal-Run-Muted
-Check ($m.Count -gt 0 -and -not ($m -contains $true)) "tree-kill: a normal copy of the app after the next ghostrun run is NOT muted ($($m -join ','))"
+Check ($m.Count -gt 0 -and -not ($m -contains $true)) "tree-kill: a normal copy of the app after the next ghostspawn run is NOT muted ($($m -join ','))"
 
-# --- 4. the same exe inside and outside ghostrun at the same time -----------------------------------
+# --- 4. the same exe inside and outside ghostspawn at the same time -----------------------------------
 # Muting a session never changes other running sessions, but Windows persists the mute for the exe a few
-# seconds later, so a copy the user starts while ghostrun runs would start muted. ghostrun unmutes it once.
+# seconds later, so a copy the user starts while ghostspawn runs would start muted. ghostspawn unmutes it once.
 if (-not $SkipConcurrent) {
     New-App 'concurrent'
 
-    # 4a/4b: outside copy already running (unmuted), then another started while ghostrun runs
+    # 4a/4b: outside copy already running (unmuted), then another started while ghostspawn runs
     $outside = Start-Outside 40; $null = Wait-Session $outside.Id
     $g = Start-Ghost @('-v', '-t', '16') "$tmp\6.txt"; $child = ChildPid "$tmp\6.txt"
     $m = Wait-Session $child; Start-Sleep -Milliseconds 300
-    Check ((MuteOf $child) -contains $true) "concurrent: ghostrun's session of pid $child is muted"
-    Check (-not ((MuteOf $outside.Id) -contains $true)) "concurrent: already-open outside pid $($outside.Id) stays unmuted while ghostrun's copy is muted ($((MuteOf $outside.Id) -join ','))"
+    Check ((MuteOf $child) -contains $true) "concurrent: ghostspawn's session of pid $child is muted"
+    Check (-not ((MuteOf $outside.Id) -contains $true)) "concurrent: already-open outside pid $($outside.Id) stays unmuted while ghostspawn's copy is muted ($((MuteOf $outside.Id) -join ','))"
     Start-Sleep -Milliseconds $PersistMs   # the mute is persisted for the app by now
     Check (-not ((MuteOf $outside.Id) -contains $true)) "concurrent: already-open outside pid $($outside.Id) still unmuted after the mute was persisted"
     $late = Start-Outside 30; $null = Wait-Session $late.Id; Start-Sleep -Milliseconds 300
     $lateMute = MuteOf $late.Id
-    Check ($lateMute.Count -gt 0 -and -not ($lateMute -contains $true)) "concurrent: outside pid $($late.Id) started while ghostrun runs is unmuted ($($lateMute -join ','))"
-    Check ((MuteOf $child) -contains $true -and -not ((MuteOf $child) -contains $false)) "concurrent: ghostrun's session stays muted after that ($((MuteOf $child) -join ','))"
+    Check ($lateMute.Count -gt 0 -and -not ($lateMute -contains $true)) "concurrent: outside pid $($late.Id) started while ghostspawn runs is unmuted ($($lateMute -join ','))"
+    Check ((MuteOf $child) -contains $true -and -not ((MuteOf $child) -contains $false)) "concurrent: ghostspawn's session stays muted after that ($((MuteOf $child) -join ','))"
     # once only: the user's own mute of that copy is respected afterwards
-    $null = [GhostRunTests.AudioSessions]::SetMute([uint32]$late.Id, $true); Start-Sleep -Milliseconds 2000
-    Check ((MuteOf $late.Id) -contains $true) "concurrent: ghostrun does not undo the user muting pid $($late.Id) later"
-    # Then the user closes that copy, before ghostrun exits. On Windows 11 26200 a running copy the user muted is what
+    $null = [GhostSpawnTests.AudioSessions]::SetMute([uint32]$late.Id, $true); Start-Sleep -Milliseconds 2000
+    Check ((MuteOf $late.Id) -contains $true) "concurrent: ghostspawn does not undo the user muting pid $($late.Id) later"
+    # Then the user closes that copy, before ghostspawn exits. On Windows 11 26200 a running copy the user muted is what
     # Windows remembers for the app (committed ~5 s after the mute), so leaving it running would make the "after exit"
-    # checks below test the user's own mute instead of ghostrun's restore.
+    # checks below test the user's own mute instead of ghostspawn's restore.
     Stop-Process -Id $late.Id -Force -ErrorAction SilentlyContinue
     $g.WaitForExit()
     $log6 = @(Get-Content "$tmp\6.txt")
     $log6 | Where-Object { $_ -match 'audio: (muted|unmuted|restored)' } | ForEach-Object { "  $_" }
     Check (@($log6 | Where-Object { $_ -match "unmuted new session of pid $($late.Id) |cleared the mute Windows persisted for $AppRx" }).Count -gt 0) "concurrent: log shows the persisted/inherited mute was cleared (so the scenario really happened)"
 
-    # 4d: after ghostrun exits, a new outside copy is unmuted, at once and after the persistence delay
+    # 4d: after ghostspawn exits, a new outside copy is unmuted, at once and after the persistence delay
     $now = Normal-Run-Muted
     Check ($now.Count -gt 0 -and -not ($now -contains $true)) "after exit: outside copy started right away is unmuted ($($now -join ','))"
     Start-Sleep -Milliseconds $PersistMs
@@ -386,20 +386,20 @@ if (-not $SkipConcurrent) {
     Check ($later.Count -gt 0 -and -not ($later -contains $true)) "after exit: outside copy started $($PersistMs / 1000) s later is unmuted ($($later -join ','))"
     Stop-Process -Id $outside.Id, $late.Id -Force -ErrorAction SilentlyContinue
 
-    # 4c: outside copy the user had muted before ghostrun started is left muted
+    # 4c: outside copy the user had muted before ghostspawn started is left muted
     New-App 'user-muted'
     $own = Start-Outside 40; $null = Wait-Session $own.Id
-    $null = [GhostRunTests.AudioSessions]::SetMute([uint32]$own.Id, $true)
+    $null = [GhostSpawnTests.AudioSessions]::SetMute([uint32]$own.Id, $true)
     Start-Sleep -Milliseconds $PersistMs   # the user's mute is the persisted state now
     $g = Start-Ghost @('-v', '-t', '14') "$tmp\7.txt"; $child = ChildPid "$tmp\7.txt"
     $null = Wait-Session $child; Start-Sleep -Milliseconds 1500
-    Check ((MuteOf $own.Id) -contains $true) "user-muted: outside pid $($own.Id) muted before ghostrun stays muted ($((MuteOf $own.Id) -join ','))"
+    Check ((MuteOf $own.Id) -contains $true) "user-muted: outside pid $($own.Id) muted before ghostspawn stays muted ($((MuteOf $own.Id) -join ','))"
     $next = Start-Outside 20; $null = Wait-Session $next.Id; Start-Sleep -Milliseconds 1000
     Check ((MuteOf $next.Id) -contains $true) "user-muted: a new outside copy keeps the user's persisted mute ($((MuteOf $next.Id) -join ','))"
     $g.WaitForExit()
-    Check ((MuteOf $own.Id) -contains $true) "user-muted: outside pid $($own.Id) still muted after ghostrun exits"
+    Check ((MuteOf $own.Id) -contains $true) "user-muted: outside pid $($own.Id) still muted after ghostspawn exits"
     $log7 = @(Get-Content "$tmp\7.txt")
-    Check (@($log7 | Where-Object { $_ -match 'unmuted' -and $_ -notmatch 'restored' }).Count -eq 0) "user-muted: ghostrun unmuted nothing outside the job"
+    Check (@($log7 | Where-Object { $_ -match 'unmuted' -and $_ -notmatch 'restored' }).Count -eq 0) "user-muted: ghostspawn unmuted nothing outside the job"
     Stop-Process -Id $own.Id, $next.Id -Force -ErrorAction SilentlyContinue
 }
 

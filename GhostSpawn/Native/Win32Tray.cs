@@ -1,6 +1,6 @@
 using System.Runtime.InteropServices;
 
-namespace GhostRun.Native;
+namespace GhostSpawn.Native;
 
 /// <summary>user32/shell32/gdi32 imports for the notification-area icon (<see cref="TrayIcon"/>) and its flyout. No UI framework.</summary>
 internal static unsafe partial class Win32Tray

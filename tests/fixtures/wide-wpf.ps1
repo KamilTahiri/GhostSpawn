@@ -15,7 +15,7 @@ for ($i = 0; $i -lt $all.Count; $i++) {
     [Windows.Controls.Grid]::SetColumn($b, $i); [void]$grid.Children.Add($b)
 }
 $w = New-Object Windows.Window
-$w.Title = 'GhostRun wide WPF'
+$w.Title = 'GhostSpawn wide WPF'
 $w.WindowStartupLocation = 'Manual'; $w.Left = 0; $w.Top = 0
 $w.Width = [Windows.SystemParameters]::WorkArea.Width; $w.Height = 600
 $w.Content = $grid

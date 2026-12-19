@@ -1,13 +1,13 @@
-using GhostRun.Native;
-using static GhostRun.Native.Win32Audio;
+using GhostSpawn.Native;
+using static GhostSpawn.Native.Win32Audio;
 
-namespace GhostRun;
+namespace GhostSpawn;
 
 /// <summary>
-/// <c>ghostrun --watchdog &lt;parent-pid&gt; &lt;job-name&gt; &lt;ready-event&gt;</c>: a detached helper that undoes a ghostrun
+/// <c>ghostspawn --watchdog &lt;parent-pid&gt; &lt;job-name&gt; &lt;ready-event&gt;</c>: a detached helper that undoes a ghostspawn
 /// run's changes when that run is killed before it can do so itself (TerminateProcess, an agent's tool timeout).
 ///
-/// A ghostrun starts it, outside its own job and any job it is in, as soon as it records state that must be undone
+/// A ghostspawn starts it, outside its own job and any job it is in, as soon as it records state that must be undone
 /// (an app muted in audio-journal.json, the WPF switch in wpf-render.json). The watchdog then:
 ///  * opens the run's job by name and holds references to the job's audio sessions (AudioMuter, track-only).
 ///    This is required: a session disappears as soon as its process dies, unless someone holds it, and only a
@@ -16,28 +16,28 @@ namespace GhostRun;
 ///  * on a normal shutdown the parent sets the release event once its processes are gone, and the watchdog exits at
 ///    once (dropping its session references), so the parent is the last holder when it unmutes;
 ///  * when the parent is gone: if it exited normally its journals are clean and the watchdog just exits. If not:
-///    while the job's processes still run (only ghostrun was killed), it ends the job first, still muted (its own job
+///    while the job's processes still run (only ghostspawn was killed), it ends the job first, still muted (its own job
 ///    handle kept KILL_ON_JOB_CLOSE from firing), so both kill paths continue the same way: wait until the processes
 ///    have exited and their sessions expired, unmute the sessions it still holds, clear the mute Windows persisted for
 ///    those apps in the registry (see <see cref="PersistedMute"/>), repair the WPF switch, wait for the audio service
 ///    to commit the unmute, and exit.
-/// If a step fails, the journal entries stay (ownerless) and the next ghostrun run repairs them, as before.
-/// Diagnostics go to %USERPROFILE%\.ghostrun\watchdog.log, since the watchdog has no console.
+/// If a step fails, the journal entries stay (ownerless) and the next ghostspawn run repairs them, as before.
+/// Diagnostics go to %USERPROFILE%\.ghostspawn\watchdog.log, since the watchdog has no console.
 /// </summary>
 internal static class Watchdog
 {
-    /// <summary>Set GHOSTRUN_NO_WATCHDOG=1 to never start one (tests of the next-run repair use it).</summary>
-    public static bool Disabled => Environment.GetEnvironmentVariable("GHOSTRUN_NO_WATCHDOG") is "1" or "true";
+    /// <summary>Set GHOSTSPAWN_NO_WATCHDOG=1 to never start one (tests of the next-run repair use it).</summary>
+    public static bool Disabled => Environment.GetEnvironmentVariable("GHOSTSPAWN_NO_WATCHDOG") is "1" or "true";
 
     private const int RegistrySettleMs = 800; // watch briefly for a dying session's late registry write
     private const int CommitTimeoutMs = 12000; // the audio service commits ~5 s after a change; never wait forever
 
     private static readonly string LogPath = Path.Combine(Path.GetDirectoryName(AudioJournal.FilePath)!, "watchdog.log");
 
-    /// <param name="releaseEvent">Set by a ghostrun that is shutting down normally, once its processes are gone: the
-    /// watchdog then exits at once, which releases every reference it holds to the job's audio sessions. ghostrun waits
-    /// for that before it unmutes, so ghostrun holds the last reference, and its own release is what makes the audio
-    /// service apply the unmute (see AudioMuter.ReleaseSessions). Optional, for command lines of older ghostruns.</param>
+    /// <param name="releaseEvent">Set by a ghostspawn that is shutting down normally, once its processes are gone: the
+    /// watchdog then exits at once, which releases every reference it holds to the job's audio sessions. ghostspawn waits
+    /// for that before it unmutes, so ghostspawn holds the last reference, and its own release is what makes the audio
+    /// service apply the unmute (see AudioMuter.ReleaseSessions). Optional, for command lines of older ghostspawns.</param>
     public static int Run(int parentPid, string jobName, string readyEvent, string? releaseEvent = null)
     {
         nint parent = Win32Process.OpenProcess(Win32Process.SYNCHRONIZE | Win32Process.PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)parentPid);
@@ -73,11 +73,11 @@ internal static class Watchdog
                 return 0;
             }
 
-            Log($"ghostrun pid {parentPid} exited without cleaning up: {apps.Count} muted app(s){(wpfLeft ? ", WPF journal present" : "")}");
+            Log($"ghostspawn pid {parentPid} exited without cleaning up: {apps.Count} muted app(s){(wpfLeft ? ", WPF journal present" : "")}");
             var appSet = new HashSet<string>(apps, StringComparer.OrdinalIgnoreCase);
             if (job is not null && SafeActive(job) > 0)
             {
-                // Only ghostrun was killed, the job's processes still run. End them first, still muted (so nothing is
+                // Only ghostspawn was killed, the job's processes still run. End them first, still muted (so nothing is
                 // heard), the same way a tree-kill ends them: on Windows 11 26200 an unmute only sticks once the audio
                 // service has finished the session of a process that died, and an unmute just before the kill did not
                 // always reach a copy started right after (measured: 2 of 10 runs). One order for both paths.
@@ -102,7 +102,7 @@ internal static class Watchdog
             foreach (var app in apps)
                 Log(done.Contains(app)
                     ? $"unmuted {app}{(restored.Contains(app) ? "" : " (persisted state only: no live session)")}"
-                    : $"could not unmute {app} (clearing Windows' persisted mute failed); left for the next ghostrun run");
+                    : $"could not unmute {app} (clearing Windows' persisted mute failed); left for the next ghostspawn run");
 
             WpfRendering.RepairIfOrphaned(Log);
             if (appSet.Count > 0) PersistedMute.UnmuteAndSettle(appSet, RegistrySettleMs, Log);

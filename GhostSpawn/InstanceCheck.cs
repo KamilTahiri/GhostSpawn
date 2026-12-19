@@ -1,25 +1,25 @@
 using System.Diagnostics;
-using GhostRun.Native;
+using GhostSpawn.Native;
 
-namespace GhostRun;
+namespace GhostSpawn;
 
 /// <summary>
-/// Warns when the app ghostrun starts is already running outside ghostrun in this login session.
+/// Warns when the app ghostspawn starts is already running outside ghostspawn in this login session.
 ///
-/// ghostrun isolates the desktop, not files, ports, accounts or an app's single-instance IPC. A copy the user (or
+/// ghostspawn isolates the desktop, not files, ports, accounts or an app's single-instance IPC. A copy the user (or
 /// anything else) already runs can make the new process hand its arguments over and exit: with a named pipe, mutex
 /// or COM (VS Code), the file then opens in that copy's window, on the user's desktop. Or both copies work on the
-/// same documents and ports. ghostrun cannot know which apps do this, so it does not keep a list of apps: it reports
-/// the fact (same exe path, outside its job and outside other ghostrun runs) on stderr and goes on.
+/// same documents and ports. ghostspawn cannot know which apps do this, so it does not keep a list of apps: it reports
+/// the fact (same exe path, outside its job and outside other ghostspawn runs) on stderr and goes on.
 ///
 /// <list type="bullet">
-/// <item><c>ghostrun: warning: already-running exe="..." pids=1,2 hint="..."</c> when the command starts.</item>
-/// <item><c>ghostrun: warning: likely-handoff exe="..." exit=0 elapsed=1.2s hint="..."</c> at the end of the run, when
+/// <item><c>ghostspawn: warning: already-running exe="..." pids=1,2 hint="..."</c> when the command starts.</item>
+/// <item><c>ghostspawn: warning: likely-handoff exe="..." exit=0 elapsed=1.2s hint="..."</c> at the end of the run, when
 /// that warning was given, the command's main process exited with 0 within <see cref="HandoffWindow"/>, and no visible
 /// window of the job ever appeared on the hidden desktop.</item>
 /// </list>
 /// Shells and runtimes are skipped (many copies of them always run and say nothing about the app); a command started
-/// through a .cmd/.bat runs as cmd.exe and is skipped the same way. <c>GHOSTRUN_NO_INSTANCE_WARNING=1</c> turns both
+/// through a .cmd/.bat runs as cmd.exe and is skipped the same way. <c>GHOSTSPAWN_NO_INSTANCE_WARNING=1</c> turns both
 /// warnings off.
 /// </summary>
 internal sealed class InstanceCheck : IDisposable
@@ -28,10 +28,10 @@ internal sealed class InstanceCheck : IDisposable
 
     private static readonly HashSet<string> SkippedExes = new(StringComparer.OrdinalIgnoreCase)
     {
-        "powershell", "pwsh", "cmd", "conhost", "node", "dotnet", "python", "pythonw", "java", "wt", "ghostrun",
+        "powershell", "pwsh", "cmd", "conhost", "node", "dotnet", "python", "pythonw", "java", "wt", "ghostspawn",
     };
 
-    public static bool Disabled => Environment.GetEnvironmentVariable("GHOSTRUN_NO_INSTANCE_WARNING") == "1";
+    public static bool Disabled => Environment.GetEnvironmentVariable("GHOSTSPAWN_NO_INSTANCE_WARNING") == "1";
 
     private readonly string _exe;
     private readonly HiddenDesktop _desktop;
@@ -48,7 +48,7 @@ internal sealed class InstanceCheck : IDisposable
         _desktop = desktop;
         _job = job;
         _log = log;
-        _watcher = new Thread(Watch) { IsBackground = true, Name = "ghostrun window watcher" };
+        _watcher = new Thread(Watch) { IsBackground = true, Name = "ghostspawn window watcher" };
         _watcher.Start();
     }
 
@@ -68,10 +68,10 @@ internal sealed class InstanceCheck : IDisposable
             uint[] others = FindOutside(exe, mainPid, job);
             if (others.Length == 0) return null;
             Console.Error.WriteLine(
-                $"ghostrun: warning: already-running exe=\"{exe}\" pids={string.Join(',', others)} " +
+                $"ghostspawn: warning: already-running exe=\"{exe}\" pids={string.Join(',', others)} " +
                 "hint=\"another copy runs in this session; it may take over this launch (its window, not the hidden desktop) " +
                 "or share files, ports and accounts with it. Pass the app's isolated-profile option or close that copy. " +
-                "GHOSTRUN_NO_INSTANCE_WARNING=1 silences this\"");
+                "GHOSTSPAWN_NO_INSTANCE_WARNING=1 silences this\"");
             return new InstanceCheck(exe, desktop, job, log);
         }
         catch (Exception ex)
@@ -81,7 +81,7 @@ internal sealed class InstanceCheck : IDisposable
         }
     }
 
-    /// <summary>PIDs of processes in this session with the same image path, outside this job and other ghostrun runs.</summary>
+    /// <summary>PIDs of processes in this session with the same image path, outside this job and other ghostspawn runs.</summary>
     private static uint[] FindOutside(string exe, uint mainPid, JobObject job)
     {
         string name = Path.GetFileNameWithoutExtension(exe);
@@ -154,7 +154,7 @@ internal sealed class InstanceCheck : IDisposable
                      $"{mainExitedAfter?.TotalSeconds.ToString("0.0") ?? "-"} s, window seen: {_windowSeen}");
         if (_windowSeen || mainExitCode != 0 || mainExitedAfter is not { } elapsed || elapsed > HandoffWindow) return;
         Console.Error.WriteLine(
-            $"ghostrun: warning: likely-handoff exe=\"{_exe}\" exit=0 elapsed={elapsed.TotalSeconds:0.0}s " +
+            $"ghostspawn: warning: likely-handoff exe=\"{_exe}\" exit=0 elapsed={elapsed.TotalSeconds:0.0}s " +
             "hint=\"the command ended without showing a window here; the already-running copy probably took it over, " +
             "on the desktop where that copy runs\"");
     }

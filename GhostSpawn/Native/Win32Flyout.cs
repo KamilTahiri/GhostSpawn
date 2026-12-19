@@ -1,7 +1,7 @@
 using System.Runtime.InteropServices;
-using static GhostRun.Native.Win32Tray;
+using static GhostSpawn.Native.Win32Tray;
 
-namespace GhostRun.Native;
+namespace GhostSpawn.Native;
 
 /// <summary>user32/gdi32/gdiplus/dwmapi/shell32 imports for the tray flyout (<see cref="TrayFlyout"/>). No UI framework.</summary>
 internal static unsafe partial class Win32Flyout

@@ -47,7 +47,7 @@ public static class TrayMenuProbe
         return cond();
     }
 
-    static IntPtr Flyout() { IntPtr h = FindWindow("GhostRunTrayFlyout", null); return h != IntPtr.Zero && IsWindowVisible(h) ? h : IntPtr.Zero; }
+    static IntPtr Flyout() { IntPtr h = FindWindow("GhostSpawnTrayFlyout", null); return h != IntPtr.Zero && IsWindowVisible(h) ? h : IntPtr.Zero; }
     static bool IsOpen() { return Flyout() != IntPtr.Zero; }
 
     static string[] Lines()
@@ -85,8 +85,9 @@ public static class TrayMenuProbe
         return open && WaitFor(delegate { return Rows().Count > 0; }, 1000); // it publishes its rows before it shows
     }
 
-    /// <summary>Moves the mouse onto a part of a row and clicks it (button down + up), as a user would.</summary>
-    static bool Click(int row, int part)
+    /// <summary>Moves the mouse onto a part of a row and clicks it (button down + up), as a user would, then waits
+    /// <paramref name="settleMs"/> for the flyout to handle it.</summary>
+    static bool Click(int row, int part, int settleMs = 250)
     {
         IntPtr h = Flyout();
         if (h == IntPtr.Zero) return false;
@@ -98,7 +99,7 @@ public static class TrayMenuProbe
         PostMessage(h, WM_LBUTTONDOWN, (IntPtr)1, l);
         Thread.Sleep(60);
         PostMessage(h, WM_LBUTTONUP, IntPtr.Zero, l);
-        Thread.Sleep(250);
+        Thread.Sleep(settleMs);
         return true;
     }
 
@@ -112,7 +113,7 @@ public static class TrayMenuProbe
     {
         Dump();
         string[] lines = Lines();
-        Check(lines.Length > 0 && lines[0] == "GhostRun — " + runs + " running", "the header reads 'GhostRun — " + runs + " running' (got '" + (lines.Length > 0 ? lines[0] : "") + "')");
+        Check(lines.Length > 0 && lines[0] == "GhostSpawn — " + runs + " running", "the header reads 'GhostSpawn — " + runs + " running' (got '" + (lines.Length > 0 ? lines[0] : "") + "')");
         var rows = Rows();
         Check(rows.Count == runs, "one row per run (" + rows.Count + ")");
         bool ok = true;
@@ -141,7 +142,7 @@ public static class TrayMenuProbe
         // process posts (e.g. by 120/96), and the clicks land beside the buttons.
         SetProcessDpiAwarenessContext((IntPtr)(-4));
         string scenario = args[0];
-        WaitFor(delegate { return (s_tray = FindWindow("GhostRunTrayWindow", null)) != IntPtr.Zero; }, 10000);
+        WaitFor(delegate { return (s_tray = FindWindow("GhostSpawnTrayWindow", null)) != IntPtr.Zero; }, 10000);
         Check(s_tray != IntPtr.Zero, "found the tray helper's window on this desktop");
         if (s_tray == IntPtr.Zero) return 1;
 
@@ -207,11 +208,12 @@ public static class TrayMenuProbe
         // scenario "two"
         string exeA = args[1], exeB = args[2];
         if (!Open(NIN_SELECT, "a click")) return s_failed;
-        CheckLayout(2);
 
-        // The click (or double-click) that opened it must never act: Stop right after opening is ignored.
+        // The click (or double-click) that opened it must never act: Stop right after opening is ignored. Clicked
+        // before the layout checks, so a busy machine cannot push the click past the double-click time.
         Click(RowOf(exeB), Stop);
         Check(IsOpen() && !RowNamed(exeB).Stopping, "Stop clicked within the double-click time after opening does nothing");
+        CheckLayout(2);
 
         // Live timer: the elapsed time ticks while the flyout stays open.
         string t0 = RowNamed(exeA).Elapsed;
@@ -255,7 +257,8 @@ public static class TrayMenuProbe
         if (!Open(NIN_SELECT, "a click")) return s_failed;
         RECT big; GetWindowRect(Flyout(), out big);
         Thread.Sleep(GuardMs());
-        Check(Click(RowOf(exeB), Stop), "clicked Stop on " + exeB);
+        // No settle time: a run that stops quickly leaves the list within one 250 ms poll, so look at once.
+        Check(Click(RowOf(exeB), Stop, 0), "clicked Stop on " + exeB);
         Check(WaitFor(delegate { return RowNamed(exeB).Stopping; }, 1500), exeB + " shows 'stopping' at once");
         Console.WriteLine("STOPPED " + exeB);
         bool gone = WaitFor(delegate { return IsOpen() && Rows().Count == 1 && RowOf(exeA) >= 0; }, 20000);

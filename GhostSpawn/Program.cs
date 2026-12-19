@@ -1,6 +1,6 @@
 ﻿using System.ComponentModel;
 using System.Globalization;
-using GhostRun;
+using GhostSpawn;
 
 // Windows-only tool: Win32, Core Audio and the registry.
 [assembly: System.Runtime.Versioning.SupportedOSPlatform("windows")]
@@ -8,14 +8,14 @@ using GhostRun;
 const int ExitUsage = 125;
 
 const string Usage = """
-    ghostrun - run a command on an invisible Windows desktop ("Xvfb for Windows")
+    ghostspawn - run a command on an invisible Windows desktop ("Xvfb for Windows")
 
-    Usage: ghostrun [options] -- <command> [args...]
+    Usage: ghostspawn [options] -- <command> [args...]
 
     Options:
       -v, --verbose          Log Win32 calls, desktop name, PIDs and exit codes to stderr
       -t, --timeout <sec>    Kill the whole process tree after <sec> seconds (exit code 124)
-      -d, --desktop <name>   Desktop name (default: GhostRun_<pid>_<guid>, unique per run); an
+      -d, --desktop <name>   Desktop name (default: GhostSpawn_<pid>_<guid>, unique per run); an
                              existing one is reused, so parallel runs must not share a name
       -w, --wait-all         Keep running until every process in the tree has exited,
                              not just the main one (e.g. for `cmd /c start app.exe`)
@@ -25,26 +25,26 @@ const string Usage = """
                              GPU frames never reach a hidden desktop (blank/partial capture)
       -g, --keep-gpu         With --screenshot: leave WPF hardware rendering alone
       -a, --allow-audio      Do not mute the command's audio (muted by default; the original
-                             mute state of each app is restored when ghostrun exits). Agents:
+                             mute state of each app is restored when ghostspawn exits). Agents:
                              only when the user asked to hear the app
           --no-tray          Do not show the notification-area icon for this run
       -h, --help             Show this help
 
     stdin/stdout/stderr stay attached to this terminal. GUI windows of the command and all of
-    its children are created on the hidden desktop and are killed when ghostrun exits.
-    Exit code: the command's exit code, 124 on timeout, 130 on Ctrl+C, 125 on ghostrun errors.
-    If the same exe already runs outside ghostrun, stderr gets "ghostrun: warning: already-running"
+    its children are created on the hidden desktop and are killed when ghostspawn exits.
+    Exit code: the command's exit code, 124 on timeout, 130 on Ctrl+C, 125 on ghostspawn errors.
+    If the same exe already runs outside ghostspawn, stderr gets "ghostspawn: warning: already-running"
     (and "likely-handoff" if the command then exits 0 within 10 s without a window), since that
-    copy may take the launch over. GHOSTRUN_NO_INSTANCE_WARNING=1 turns this off.
+    copy may take the launch over. GHOSTSPAWN_NO_INSTANCE_WARNING=1 turns this off.
     While runs are active, a ghost icon in the notification area lists them; its flyout can
     mute/unmute a run live and stop one or all (that run then cleans up and exits with 130).
-    It goes away with the last run. --no-tray or GHOSTRUN_NO_TRAY=1 turns it off.
+    It goes away with the last run. --no-tray or GHOSTSPAWN_NO_TRAY=1 turns it off.
 
     Examples:
-      ghostrun -- notepad.exe
-      ghostrun --verbose --timeout 5 -- notepad.exe
-      ghostrun -- npm test
-      ghostrun -t 5 -w -s shot.png -- msedge --user-data-dir=%TEMP%\gr-edge https://example.com
+      ghostspawn -- notepad.exe
+      ghostspawn --verbose --timeout 5 -- notepad.exe
+      ghostspawn -- npm test
+      ghostspawn -t 5 -w -s shot.png -- msedge --user-data-dir=%TEMP%\gs-edge https://example.com
     """;
 
 // Internal: the notification-area icon that runs start on demand (see TrayIcon.cs).
@@ -111,22 +111,22 @@ if (command is null || command.Count == 0) return Fail("no command given");
 
 try
 {
-    return new GhostRunner(new GhostRunOptions(command, desktop, timeout, waitAll, verbose, screenshot, allowAudio, keepGpu, noTray)).Run();
+    return new GhostSpawner(new GhostSpawnOptions(command, desktop, timeout, waitAll, verbose, screenshot, allowAudio, keepGpu, noTray)).Run();
 }
 catch (Win32Exception ex)
 {
-    Console.Error.WriteLine($"ghostrun: {ex.Message}");
+    Console.Error.WriteLine($"ghostspawn: {ex.Message}");
     return ExitUsage;
 }
 catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
 {
-    Console.Error.WriteLine($"ghostrun: {ex.Message}");
+    Console.Error.WriteLine($"ghostspawn: {ex.Message}");
     return ExitUsage;
 }
 
 static int Fail(string message)
 {
-    Console.Error.WriteLine($"ghostrun: {message}");
-    Console.Error.WriteLine("Usage: ghostrun [options] -- <command> [args...]   (ghostrun --help for details)");
+    Console.Error.WriteLine($"ghostspawn: {message}");
+    Console.Error.WriteLine("Usage: ghostspawn [options] -- <command> [args...]   (ghostspawn --help for details)");
     return 125;
 }
