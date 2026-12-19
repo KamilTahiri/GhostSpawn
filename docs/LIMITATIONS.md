@@ -1,0 +1,90 @@
+# Limitations
+
+What GhostSpawn deliberately does not do, the known limits of running on a hidden desktop, and the WPF rendering
+switch. Most of these follow from the design in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## What GhostSpawn does not do
+
+- **No "peek" and no "attach".** ghostspawn cannot show you its desktop for a moment or take over a window that is
+  already open. `SwitchDesktop` swaps the whole screen, not one window, and your own desktop disappears while it is
+  switched. Windows cannot move a window to another desktop: a window belongs to the desktop of the thread that
+  created it, and a thread that has windows cannot change desktops. An "attach" mode would have to hide windows on
+  your own desktop instead, which is brittle: apps show their windows again, dialogs and popups flash up, and a new
+  window takes focus before anything can hide it.
+- **Not a sandbox, and not for co-editing.** ghostspawn isolates the desktop (windows, focus, input) and the
+  command's audio. It does not isolate files, the registry, accounts, the network or local ports, named pipes and
+  mutexes, or the clipboard (shared by all desktops of a session). An app started next to your own copy of it can:
+  - overwrite the same document, last write wins (a `.blend`, `.rbxl` or Office file open in both);
+  - fight over a fixed local port or MCP bridge, or reuse yours;
+  - act in your signed-in account;
+  - hand off to your window (see [Known limitations](#known-limitations)).
+
+  Opening a document only to look at it is safe as long as nothing saves it (autosave and recovery files count).
+  Apps with an isolated profile switch (`--user-data-dir`, `-profile`, `--home`) are safe next to your copy, and so
+  are apps that run as independent instances (test runners, your own builds).
+- **The agent cannot hear the app.** Muting is done in the app's Windows audio session, and Windows applies that
+  mute before any capture: measured on Windows 11 build 26200, a process-loopback capture
+  (`ActivateAudioInterfaceAsync`, `VAD\Process_Loopback`) of a muted app, or of one at session volume 0, records
+  digital silence. Windows has no silent output device of its own, so without a virtual audio driver there is no
+  way to keep the sound off your speakers and still record it. An agent therefore cannot check a wrapped app's
+  sound effects, music or audio bugs. `-a` makes the app audible, to you as well.
+
+## Known limitations
+
+- **Single-instance apps can escape.** If the app is already running on your visible desktop, what happens depends
+  on how it finds its running instance (measured December 2026):
+  - *Named pipe, socket, mutex or COM* (VS Code and other apps with their own IPC): these are shared by the whole
+    session, so the new process hands its arguments to your instance and exits with `0`. The file opens in **your**
+    window on your normal desktop, and ghostspawn reports success with nothing on its desktop.
+  - *Window lookup* (`FindWindow`, which only sees the caller's desktop): Chromium browsers find no instance, then
+    fail on the locked profile and exit (Edge: code `21`). Windows 11 Notepad opens a second, hidden window.
+
+  Use the app's own profile switch (`--user-data-dir`, `-profile`, an app's `--home`) or close your copy first.
+  ghostspawn prints an `already-running` [warning](USAGE.md#warnings) when another copy runs, and `likely-handoff` when the
+  command then exits with `0` without showing a window.
+  See [What GhostSpawn does not do](#what-ghostspawn-does-not-do).
+- **Launcher stubs** exit right after starting the real app (Windows 11 `notepad.exe`, `cmd /c start ...`). Without
+  `--wait-all`, ghostspawn treats that as the end of the command and kills the app.
+- **MessageBox and system sounds are not muted.** Windows plays `MessageBox`, `MessageBeep` and event sounds through
+  the shared *System Sounds* session, which belongs to no single process. Muting it would silence the whole system,
+  so ghostspawn leaves it alone. Audio played for the app by a process outside the job is not muted either.
+- **GPU-rendered windows other than WPF** may capture blank or stale. See below.
+- **Console programs share ghostspawn's console.** Ctrl+C reaches both, and ghostspawn then terminates the job.
+  TUIs that put the console in raw mode receive Ctrl+C as a keystroke instead.
+- **Windows PowerShell 5.1 mangles arguments that contain `"`** when it calls any native exe. Use `cmd` or
+  PowerShell 7.3+ for such arguments. In `.cmd`/`.bat` commands, `%`, `^` and `&` are still interpreted by `cmd`.
+- **Desktop heap.** Each desktop uses session desktop heap. Hundreds of ghostspawn instances running at the same
+  time can exhaust it.
+- **DWM composition cannot be tested.** DWM composes only the active desktop, so whatever depends on the composed
+  screen behaves differently on a hidden one: `BitBlt` from the screen DC captures nothing useful, and
+  `SetWindowDisplayAffinity` (`WDA_MONITOR`, `WDA_EXCLUDEFROMCAPTURE`) has no composed output to exclude a window
+  from. Test those on the visible desktop.
+- **No input from outside.** A hidden desktop never receives input. Global `SendInput`, game-engine Raw Input, and
+  UI-clicking scripts or screen-control tools running on your normal desktop cannot reach its windows. Drive the app
+  through an in-app test API, or run the UI automation (Playwright/CDP, UI Automation) as part of the same
+  `ghostspawn` invocation, so it lives on the hidden desktop too.
+- **Parallel runs** of independent apps are fully isolated (own desktop, job, screenshot, audio state). Two limits
+  remain: single-instance apps (Chrome or Edge without a separate `--user-data-dir`) still hand off to an instance
+  that is already running, and the WPF `DisableHWAcceleration` switch is per user, so while any `-s` run is active
+  every WPF app the user starts renders in software (the last `-s` run to finish restores it).
+
+## WPF apps and GPU rendering
+
+Hardware-rendered WPF (Direct3D 9) never delivers its frames to a window on a desktop that is not shown.
+`PrintWindow`, `BitBlt` and even the app's own window DC return a blank client area, or a stale, partial frame
+painted before the first Direct3D present. Software-rendered WPF captures exactly.
+
+WPF has no per-process switch that an outside tool can set. It only has the per-user value
+`HKCU\Software\Microsoft\Avalon.Graphics\DisableHWAcceleration`. For `--screenshot` runs, ghostspawn sets it to `1`
+before the command starts and restores the original afterwards:
+
+- The original value and the PIDs of the ghostspawn runs that need it are kept in `%USERPROFILE%\.ghostspawn\wpf-render.json`.
+- Overlapping runs share it; the last one restores it.
+- After a hard kill, the run's watchdog restores it (or else the next ghostspawn run).
+- A value you already set to `1` is left alone.
+
+Side effect: a WPF app you start yourself while a `--screenshot` run is active also renders in software, which
+looks the same and uses a little more CPU. `--keep-gpu` turns this off.
+
+Other apps that present Direct3D/OpenGL frames in the same way can show the same blank capture. With `--verbose`,
+ghostspawn prints a hint when a window comes back as one flat colour.
