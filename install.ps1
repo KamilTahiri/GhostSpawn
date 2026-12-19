@@ -37,7 +37,14 @@ function Install-GhostSpawn {
     $tag = if ($Version) { if ($Version.StartsWith('v')) { $Version } else { "v$Version" } }
     $api = if ($tag) { "https://api.github.com/repos/$repo/releases/tags/$tag" } else { "https://api.github.com/repos/$repo/releases/latest" }
     Write-Host "GhostSpawn installer: looking up $(if ($tag) { $tag } else { 'the latest release' }) for win-$Arch"
-    $release = Invoke-RestMethod -Uri $api -Headers $headers
+    try { $release = Invoke-RestMethod -Uri $api -Headers $headers }
+    catch {
+        $status = try { [int]$_.Exception.Response.StatusCode } catch { 0 }
+        if ($status -eq 404) {
+            throw "No release $(if ($tag) { $tag } else { '(latest)' }) found at github.com/$repo/releases. Check the version, or set GITHUB_TOKEN if the repository is private."
+        }
+        throw "Could not reach the GitHub API ($api): $($_.Exception.Message)"
+    }
     $zipName = "ghostspawn-$($release.tag_name)-win-$Arch.zip"
     $zipAsset = $release.assets | Where-Object name -eq $zipName
     $sumAsset = $release.assets | Where-Object name -eq 'SHA256SUMS.txt'
