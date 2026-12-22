@@ -68,11 +68,16 @@ it starts a small watchdog for it:
 a copy of itself (`ghostspawn --watchdog ...`), detached, with no console and no inherited handles. There is one per kind,
 because they must live in different places:
 
-- The **audio watchdog** is started as a child of the user's Explorer (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`), so it is in
-  neither the caller's job nor its process tree. Agents stop a command by killing all of it, by job or by parent pid
-  (`taskkill /T`), and a watchdog that dies too leaves the app muted. If Explorer cannot be used (ghostspawn is elevated,
-  or no Explorer runs in the session), it starts outside the caller's job where that job allows breakaway, else inside.
-- The **WPF watchdog** always starts that second way. The WPF switch is a registry value, and a ghostspawn started inside a
+- Both start with `CREATE_BREAKAWAY_FROM_JOB`, through a stub (`ghostspawn --start-detached ...`) that starts the watchdog
+  and exits at once. Agents stop a command by killing all of it, by job or by parent pid (`taskkill /T`): breakaway leaves
+  the job, and with the stub gone no parent link leads to the watchdog.
+- Only where the caller's job forbids breakaway (some agent sandboxes), the **audio watchdog** is started as a child of the
+  user's Explorer instead (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`), because a watchdog that dies too leaves the app muted.
+  Security products may look at a process that picks another parent, so ordinary shells and CI never get there. Asking
+  Explorer through Shell COM (`IShellDispatch2.ShellExecute`) was measured as an alternative: it loses the environment
+  (`GHOSTSPAWN_HOME`), returns neither a pid nor an error, and is slower. If Explorer cannot be used (ghostspawn is
+  elevated, or no Explorer runs in the session), the watchdog stays in the caller's job.
+- The **WPF watchdog** never uses Explorer. The WPF switch is a registry value, and a ghostspawn started inside a
   packaged app (e.g. the Claude desktop app) reads and writes the package's private copy of `HKCU`, which a process
   under Explorer does not see. If it dies with the tree, the next run repairs the switch.
 
@@ -111,7 +116,7 @@ tree-kill leaves behind. Measured on Windows 11:
   from an earlier run can land after a later one has started. `audio-test.ps1` therefore runs each section with its
   own copy of a small test app (`<section>_<guid>.exe`); measured that way, 10 of 10 suites passed every check, the
   post-kill checks included (with one shared `powershell.exe`, about 1 in 5 suites had failed).
-- On those builds, a kill that also takes the watchdog (only possible where it could not start under Explorer, see above)
+- On those builds, a kill that also takes the watchdog (only possible where it had to stay in one of the caller's jobs, see above)
   leaves no process that could unmute the app: a copy started right after it starts muted, until the next ghostspawn run of that app
   (which repairs it from the journal) or until you unmute it in the Volume mixer. This is a limit of Windows, not a
   race; `audio-test.ps1` reports that copy as `INFO` and asserts the repair.

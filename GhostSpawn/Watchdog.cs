@@ -9,9 +9,9 @@ namespace GhostSpawn;
 ///
 /// A ghostspawn starts it, outside its own job and any job it is in, as soon as it records state that must be undone
 /// (an app muted in audio-journal.json, the WPF switch in wpf-render.json): one per kind, because they must live in
-/// different places (see GhostSpawner.StartWatchdog). The audio watchdog runs under Explorer, out of reach of a kill of
-/// the caller's process tree; the WPF one stays with the run, whose view of HKCU it needs, and only waits for the parent
-/// and repairs the switch. The audio watchdog:
+/// different places (see GhostSpawner.StartWatchdog). Both run out of reach of a kill of the caller's
+/// process tree; where the caller's job forbids that, the audio watchdog runs under Explorer, and the WPF one stays
+/// in the job, because it needs the run's view of HKCU. The WPF one only waits for the parent and repairs the switch. The audio watchdog:
 ///  * opens the run's job by name and holds references to the job's audio sessions (AudioMuter, track-only).
 ///    This is required: a session disappears as soon as its process dies, unless someone holds it, and only a
 ///    held session can still change the mute that Windows persists for the app;

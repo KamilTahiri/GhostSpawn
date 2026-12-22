@@ -272,13 +272,15 @@ Check (@(JournalApps | Where-Object { $_ -match $AppRx }).Count -eq 0) "no watch
 
 # 3d. true tree-kill, as an AI agent stops a command: everything it started dies at once, after Windows has persisted
 # the mute. Either its Job Object is terminated (one that allows breakaway, and one that forbids it), or the process tree
-# is walked by parent pid (taskkill /T). The watchdog runs under Explorer, so it must survive all three.
+# is walked by parent pid (taskkill /T). The watchdog must survive all three:
+# outside the job and the process tree, and under Explorer only where the job forbids breakaway.
 #
 # Where Windows keeps the mute a new session of the app starts with depends on the build (see GhostSpawn\PersistedMute.cs):
 #  * older Windows 11 builds: the registry (PropertyStore value 5), which ghostspawn keeps at "unmuted" while it runs;
 #  * builds measured from 2026-12-12: the audio service's memory. A process that dies muted is recorded as muted at
 #    once, and only a session of the app itself can undo that: the watchdog unmutes the expired session once the
 #    service has expired it, and exits after the service's next commit (~5 s).
+# Run this from a shell whose own job allows breakaway: a stricter one also decides where the watchdog can go.
 # So with a surviving watchdog, a copy started once the watchdog has exited must be unmuted (waited for as an event,
 # not a delay). Without a watchdog nothing alive can undo it on the newer builds: reported, not asserted;
 # 3e asserts that the next ghostspawn run of the app repairs it.
@@ -305,7 +307,11 @@ namespace GhostSpawnTests {
     /// <summary>Milliseconds until an entry of <paramref name="exe"/> is rewritten after <paramref name="sinceUtc"/>, or -1 after the timeout.</summary>
     public static long WaitForRewrite(string exe, DateTime sinceUtc, int timeoutMs) {
       var sw = Stopwatch.StartNew(); long since = sinceUtc.ToFileTimeUtc();
-      while (sw.ElapsedMilliseconds < timeoutMs) { if (LastWrite(exe) >= since) return sw.ElapsedMilliseconds; Thread.Sleep(50); }
+      while (sw.ElapsedMilliseconds < timeoutMs) { 
+        try { if (LastWrite(exe) >= since) return sw.ElapsedMilliseconds; }
+        catch (System.IO.IOException) { } // entries were deleted while listing them (another instance's cleanup): look again
+        Thread.Sleep(50);
+      }
       return -1;
     }
   }
@@ -343,7 +349,7 @@ foreach ($kind in 'tree-breakaway', 'tree-no-breakaway', 'tree-taskkill', 'tree-
     if ($watched) {
         Wait-Log $err 'watchdog pid \d+ started'
         $line = Select-String -Path $err -Pattern 'watchdog pid \d+ started.*' | Select-Object -First 1
-        Check ($line -and $line.Line -match 'under Explorer.*, ready') "${kind}: the watchdog runs under Explorer ($(if ($line) { $line.Matches[0].Value }))"
+        Check ($line -and $line.Line -match "$(if ($kind -eq 'tree-no-breakaway') { 'breakaway not allowed: under Explorer' } else { "outside the caller's job and process tree" }).*, ready") "${kind}: the watchdog runs where it should ($(if ($line) { $line.Matches[0].Value }))"
     }
     Start-Sleep -Milliseconds $PersistMs   # past the audio service's commit of the mute (~5 s)
     $reg = RegistryMutes

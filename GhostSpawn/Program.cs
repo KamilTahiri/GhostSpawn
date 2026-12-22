@@ -1,6 +1,8 @@
 ﻿using System.ComponentModel;
 using System.Globalization;
+using System.Reflection;
 using GhostSpawn;
+using GhostSpawn.Native;
 
 // Windows-only tool: Win32, Core Audio and the registry.
 [assembly: System.Runtime.Versioning.SupportedOSPlatform("windows")]
@@ -29,6 +31,7 @@ const string Usage = """
                              only when the user asked to hear the app
           --no-tray          Do not show the notification-area icon for this run
       -h, --help             Show this help
+      -V, --version          Show the version (with the commit it was built from) and exit
 
     stdin/stdout/stderr stay attached to this terminal. GUI windows of the command and all of
     its children are created on the hidden desktop and are killed when ghostspawn exits.
@@ -50,6 +53,9 @@ const string Usage = """
 // Internal: the notification-area icon that runs start on demand (see TrayIcon.cs).
 if (args is ["--tray"]) return TrayIcon.Run();
 
+// Internal: starts the rest of the command line as a process of its own and exits with its pid (see DetachedProcess).
+if (args.Length > 1 && args[0] == DetachedProcess.StubSwitch) return DetachedProcess.RunStub(args[1..]);
+
 // Internal: a detached helper a run starts to clean up after itself if it is killed (see Watchdog.cs).
 if (args.Length == 6 && args[0] == "--watchdog" && int.TryParse(args[1], NumberStyles.None, CultureInfo.InvariantCulture, out int parentPid))
     return Watchdog.Run(parentPid, args[2], args[3], args[4], args[5]);
@@ -70,6 +76,9 @@ for (int i = 0; i < args.Length; i++)
             break;
         case "-h" or "--help" or "/?":
             Console.Out.WriteLine(Usage);
+            return 0;
+        case "-V" or "--version":
+            Console.Out.WriteLine($"ghostspawn {ShortVersion()}");
             return 0;
         case "-v" or "--verbose":
             verbose = true;
@@ -122,6 +131,14 @@ catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
 {
     Console.Error.WriteLine($"ghostspawn: {ex.Message}");
     return ExitUsage;
+}
+
+// "0.4.2+1a2b3c4": the version and the commit the build embeds, shortened (no commit when built outside a Git checkout).
+static string ShortVersion()
+{
+    string full = Assembly.GetExecutingAssembly().GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "unknown";
+    int plus = full.IndexOf('+');
+    return plus >= 0 && full.Length > plus + 8 ? full[..(plus + 8)] : full;
 }
 
 static int Fail(string message)

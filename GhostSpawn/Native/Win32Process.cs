@@ -277,10 +277,13 @@ internal sealed unsafe class SuspendedProcess : IDisposable
 }
 
 /// <summary>Where <see cref="DetachedProcess"/> could start a process, best first.</summary>
-internal enum DetachedPlacement { UnderExplorer, OutsideJob, CallersJob }
+internal enum DetachedPlacement { OutsideJob, UnderExplorer, CallersJob }
 
 internal static unsafe class DetachedProcess
 {
+    /// <summary>First argument of the stub <see cref="StartOrphan"/> uses; the rest is the command line to start.</summary>
+    public const string StubSwitch = "--start-detached";
+
     /// <summary>
     /// Starts a process with no console, no inherited handles (so it never holds our caller's stdout pipe
     /// open), in the system directory (so it never locks the caller's working folder), and outside any job
@@ -288,29 +291,58 @@ internal static unsafe class DetachedProcess
     /// job forbids breakaway, it is started inside that job instead. Returns the pid.
     /// </summary>
     /// <param name="desktop">Desktop to start it on (e.g. WinSta0\Default); null: the caller's.</param>
-    /// <param name="underExplorer">First try to start it as a child of the user's Explorer
-    /// (PROC_THREAD_ATTRIBUTE_PARENT_PROCESS). It is then in none of our jobs, even one that forbids breakaway, and
-    /// not in our process tree, so neither a job kill nor a kill by parent pid (taskkill /T) reaches it. It also leaves
-    /// a packaged (MSIX) caller's container: it sees the real HKCU, not the package's private copy.</param>
-    public static uint Start(string exe, string commandLine, out DetachedPlacement placement, string? desktop = null, bool underExplorer = false)
+    public static uint Start(string exe, string commandLine, out DetachedPlacement placement, string? desktop = null)
     {
-        if (underExplorer && TryStartUnderExplorer(exe, commandLine, desktop) is { } child)
+        placement = DetachedPlacement.OutsideJob;
+        uint pid = Create(exe, commandLine, desktop, Win32Process.CREATE_BREAKAWAY_FROM_JOB, 0);
+        if (pid == 0 && Marshal.GetLastPInvokeError() == Win32Process.ERROR_ACCESS_DENIED)
         {
-            placement = DetachedPlacement.UnderExplorer;
-            return child;
+            placement = DetachedPlacement.CallersJob;
+            pid = Create(exe, commandLine, desktop, 0, 0);
         }
-        foreach (bool breakaway in new[] { true, false })
+        return pid != 0 ? pid : throw Win32Error.Last($"CreateProcessW({exe})");
+    }
+
+    /// <summary>
+    /// Starts this exe with <paramref name="arguments"/> so that it also survives a kill of our process tree by parent pid
+    /// (taskkill /T): leaving the job does not change the parent. A stub (this exe with <see cref="StubSwitch"/>) breaks
+    /// away, starts the process and exits, so nothing links the process to us any more.
+    ///
+    /// Only where the job forbids breakaway, and with <paramref name="explorerFallback"/>, it is started as a child of the
+    /// user's Explorer instead. That leaves the job too, but choosing another parent is what some security products
+    /// look for, so it is never the first choice. It also leaves a packaged (MSIX) caller's container: such a process
+    /// sees the real HKCU, not the package's private copy.
+    /// </summary>
+    public static uint StartOrphan(string exe, string arguments, bool explorerFallback, out DetachedPlacement placement)
+    {
+        string direct = $"{CommandLineBuilder.Quote(exe)} {arguments}", viaStub = $"{CommandLineBuilder.Quote(exe)} {StubSwitch} {arguments}";
+        placement = DetachedPlacement.OutsideJob;
+        uint stub = Create(exe, viaStub, null, Win32Process.CREATE_BREAKAWAY_FROM_JOB, 0, out nint process);
+        if (stub == 0 && Marshal.GetLastPInvokeError() == Win32Process.ERROR_ACCESS_DENIED)
         {
-            uint pid = Create(exe, commandLine, desktop, breakaway ? Win32Process.CREATE_BREAKAWAY_FROM_JOB : 0, 0);
-            if (pid != 0)
+            if (explorerFallback && TryStartUnderExplorer(exe, direct, null) is { } child)
             {
-                placement = breakaway ? DetachedPlacement.OutsideJob : DetachedPlacement.CallersJob;
-                return pid;
+                placement = DetachedPlacement.UnderExplorer;
+                return child;
             }
-            if (!breakaway || Marshal.GetLastPInvokeError() != Win32Process.ERROR_ACCESS_DENIED)
-                throw Win32Error.Last($"CreateProcessW({exe})");
+            placement = DetachedPlacement.CallersJob;
+            stub = Create(exe, viaStub, null, 0, 0, out process);
         }
-        throw new InvalidOperationException("unreachable");
+        if (stub == 0) throw Win32Error.Last($"CreateProcessW({exe})");
+        try
+        {
+            if (Win32Process.WaitForSingleObject(process, 10_000) != Win32Process.WAIT_OBJECT_0) throw new TimeoutException("the launcher stub did not finish within 10 s");
+            Win32Error.ThrowIfFalse(Win32Process.GetExitCodeProcess(process, out uint pid), "GetExitCodeProcess");
+            return pid != 0 ? pid : throw new InvalidOperationException("the launcher stub could not start the process");
+        }
+        finally { Win32Process.CloseHandle(process); }
+    }
+
+    /// <summary>The stub's side of <see cref="StartOrphan"/>: the exit code is the pid of the started process, 0 if that failed.</summary>
+    public static int RunStub(IEnumerable<string> arguments)
+    {
+        string exe = Environment.ProcessPath!;
+        return unchecked((int)Create(exe, string.Join(' ', arguments.Prepend(exe).Select(CommandLineBuilder.Quote)), null, 0, 0));
     }
 
     /// <summary>
@@ -346,6 +378,15 @@ internal static unsafe class DetachedProcess
     /// <param name="parent">Handle of the process to use as the parent; 0: this process.</param>
     private static uint Create(string exe, string commandLine, string? desktop, uint extraFlags, nint parent)
     {
+        uint pid = Create(exe, commandLine, desktop, extraFlags, parent, out nint process);
+        if (pid != 0) Win32Process.CloseHandle(process);
+        return pid;
+    }
+
+    /// <param name="process">The new process's handle, to be closed by the caller; 0 on failure.</param>
+    private static uint Create(string exe, string commandLine, string? desktop, uint extraFlags, nint parent, out nint process)
+    {
+        process = 0;
         char[] cmd = new char[commandLine.Length + 1];
         commandLine.CopyTo(0, cmd, 0, commandLine.Length);
         string dir = Environment.SystemDirectory;
@@ -378,7 +419,7 @@ internal static unsafe class DetachedProcess
                 if (!Win32Process.CreateProcess(app, c, 0, 0, bInheritHandles: false, flags, 0, d, &si, &pi)) return 0;
             }
             Win32Process.CloseHandle(pi.hThread);
-            Win32Process.CloseHandle(pi.hProcess);
+            process = pi.hProcess;
             return pi.dwProcessId;
         }
         finally

@@ -138,8 +138,9 @@ internal sealed unsafe class GhostSpawner
     /// Starts a detached watchdog (see <see cref="Watchdog"/>) the first time this run records state of that kind that
     /// must be undone, and waits up to 3 s until it is ready. Failures are logged, never fatal.
     ///
-    /// The audio watchdog starts under Explorer, so that it survives a kill of the caller's whole process tree: if it dies
-    /// too, nothing can unmute the app. It then sees the real HKCU, while a run inside a packaged app (an agent in the
+    /// Both start outside the caller's job and process tree (see <see cref="DetachedProcess.StartOrphan"/>). Where the job
+    /// forbids that, the audio watchdog starts under Explorer, so that it still survives a kill of everything the caller
+    /// started: if it dies too, nothing can unmute the app. There it sees the real HKCU, while a run inside a packaged app (an agent in the
     /// Claude desktop app) reads and writes the package's private copy. The WPF switch lives in HKCU, so it has a
     /// watchdog of its own that stays on this run's side.
     /// </summary>
@@ -155,18 +156,18 @@ internal sealed unsafe class GhostSpawner
                 using var readyEvent = new EventWaitHandle(false, EventResetMode.ManualReset, ready);
                 var releaseEvent = new EventWaitHandle(false, EventResetMode.ManualReset, release);
                 string exe = Environment.ProcessPath ?? throw new InvalidOperationException("own path unknown");
-                string cmd = $"{CommandLineBuilder.Quote(exe)} --watchdog {Environment.ProcessId} {CommandLineBuilder.Quote(_jobName)} " +
+                string arguments = $"--watchdog {Environment.ProcessId} {CommandLineBuilder.Quote(_jobName)} " +
                              $"{CommandLineBuilder.Quote(ready)} {CommandLineBuilder.Quote(release)} {scope}";
                 uint pid;
                 DetachedPlacement placement;
-                try { pid = DetachedProcess.Start(exe, cmd, out placement, underExplorer: scope == Watchdog.AudioScope); }
+                try { pid = DetachedProcess.StartOrphan(exe, arguments, explorerFallback: scope == Watchdog.AudioScope, out placement); }
                 catch { releaseEvent.Dispose(); throw; }
                 _watchdogs.Add(new RunningWatchdog(scope, pid, Win32Process.OpenProcess(Win32Process.SYNCHRONIZE, false, pid), releaseEvent));
                 bool ok = readyEvent.WaitOne(3000);
                 string where = placement switch
                 {
-                    DetachedPlacement.UnderExplorer => "under Explorer, outside the caller's process tree",
-                    DetachedPlacement.OutsideJob => "outside our job",
+                    DetachedPlacement.UnderExplorer => "breakaway not allowed: under Explorer",
+                    DetachedPlacement.OutsideJob => "outside the caller's job and process tree",
                     _ => "breakaway not allowed: inside the caller's job",
                 };
                 Log($"watchdog pid {pid} started for {(scope == Watchdog.AudioScope ? "muted audio" : "WPF render switch")} ({where}), {(ok ? "ready" : "not ready after 3 s")}");
