@@ -64,15 +64,25 @@ lists: next to each run's `.job` file, a `.info` file names its program, and the
 
 `TerminateProcess` or an agent's tool timeout leaves ghostspawn no chance to restore anything itself. So the
 first time a run records something to undo (a muted app, or the [WPF switch](LIMITATIONS.md#wpf-apps-and-gpu-rendering)),
-it starts a small watchdog:
-a copy of itself (`ghostspawn --watchdog ...`), detached, with no console and no inherited handles, outside its job and
-outside the caller's job (where that job allows breakaway). The watchdog holds the job's audio sessions (a session
+it starts a small watchdog for it:
+a copy of itself (`ghostspawn --watchdog ...`), detached, with no console and no inherited handles. There is one per kind,
+because they must live in different places:
+
+- The **audio watchdog** is started as a child of the user's Explorer (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`), so it is in
+  neither the caller's job nor its process tree. Agents stop a command by killing all of it, by job or by parent pid
+  (`taskkill /T`), and a watchdog that dies too leaves the app muted. If Explorer cannot be used (ghostspawn is elevated,
+  or no Explorer runs in the session), it starts outside the caller's job where that job allows breakaway, else inside.
+- The **WPF watchdog** always starts that second way. The WPF switch is a registry value, and a ghostspawn started inside a
+  packaged app (e.g. the Claude desktop app) reads and writes the package's private copy of `HKCU`, which a process
+  under Explorer does not see. If it dies with the tree, the next run repairs the switch.
+
+The audio watchdog holds the job's audio sessions (a session
 disappears with its process unless someone holds it) and waits on ghostspawn's process handle, using no CPU. When
 ghostspawn exits normally, ghostspawn lets the watchdog go before it restores the audio, so that ghostspawn itself holds
 the sessions last. When ghostspawn was killed, the watchdog ends the job if it still runs (the app dies muted, so
 nothing is heard), waits until the processes are gone, unmutes their sessions (see below), clears any persisted mute
-in Windows' `Audio\PolicyConfig\PropertyStore` registry key, restores the WPF switch, cleans the journals and exits. The watchdog logs to `%USERPROFILE%\.ghostspawn\watchdog.log`;
-`GHOSTSPAWN_NO_WATCHDOG=1` turns it off. If there is no watchdog, the next ghostspawn run repairs the leftovers.
+in Windows' `Audio\PolicyConfig\PropertyStore` registry key, cleans the journal and exits. The watchdogs log to `%USERPROFILE%\.ghostspawn\watchdog.log`;
+`GHOSTSPAWN_NO_WATCHDOG=1` turns them off. If there is no watchdog, the next ghostspawn run repairs the leftovers.
 
 ### Where Windows keeps an app's mute
 
@@ -101,8 +111,8 @@ tree-kill leaves behind. Measured on Windows 11:
   from an earlier run can land after a later one has started. `audio-test.ps1` therefore runs each section with its
   own copy of a small test app (`<section>_<guid>.exe`); measured that way, 10 of 10 suites passed every check, the
   post-kill checks included (with one shared `powershell.exe`, about 1 in 5 suites had failed).
-- On those builds, a kill of the *entire* tree, watchdog included (a job that forbids breakaway), leaves no process
-  that could unmute the app: a copy started right after it starts muted, until the next ghostspawn run of that app
+- On those builds, a kill that also takes the watchdog (only possible where it could not start under Explorer, see above)
+  leaves no process that could unmute the app: a copy started right after it starts muted, until the next ghostspawn run of that app
   (which repairs it from the journal) or until you unmute it in the Volume mixer. This is a limit of Windows, not a
   race; `audio-test.ps1` reports that copy as `INFO` and asserts the repair.
 

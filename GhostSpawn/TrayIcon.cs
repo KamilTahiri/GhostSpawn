@@ -59,8 +59,8 @@ internal static unsafe class TrayIcon
             if (Mutex.TryOpenExisting(MutexName, out Mutex? existing)) { existing.Dispose(); log?.Invoke("tray: helper already running"); return; }
             string exe = Environment.ProcessPath ?? throw new InvalidOperationException("own path unknown");
             string desktop = Environment.GetEnvironmentVariable("GHOSTSPAWN_TRAY_DESKTOP") is { Length: > 0 } d ? d : @"WinSta0\Default";
-            uint pid = DetachedProcess.Start(exe, $"{CommandLineBuilder.Quote(exe)} --tray", out bool brokeAway, desktop);
-            log?.Invoke($"tray: helper pid {pid} started on {desktop}" + (brokeAway ? "" : " (inside the caller's job)"));
+            uint pid = DetachedProcess.Start(exe, $"{CommandLineBuilder.Quote(exe)} --tray", out var placement, desktop);
+            log?.Invoke($"tray: helper pid {pid} started on {desktop}" + (placement == DetachedPlacement.CallersJob ? " (inside the caller's job)" : ""));
         }
         catch (Exception ex)
         {

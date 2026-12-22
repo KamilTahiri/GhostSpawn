@@ -51,10 +51,10 @@ internal sealed unsafe class GhostSpawner
     private bool _cleanedUp;
     private readonly string _jobName = $@"Local\GhostSpawn.Job.{Environment.ProcessId}.{Guid.NewGuid():N}";
     private readonly object _watchdogLock = new();
-    private bool _watchdogStarted;
-    private EventWaitHandle? _watchdogRelease; // set on a normal shutdown: the watchdog exits (see ReleaseWatchdog)
-    private nint _watchdogProcess;
-    private uint _watchdogPid;
+    private readonly List<RunningWatchdog> _watchdogs = []; // under _watchdogLock; at most one per scope
+
+    /// <param name="Release">Set on a normal shutdown: the watchdog exits (see <see cref="ReleaseWatchdogs"/>).</param>
+    private sealed record RunningWatchdog(string Scope, uint Pid, nint Process, EventWaitHandle Release);
 
     public GhostSpawner(GhostSpawnOptions options) => _options = options;
 
@@ -94,7 +94,7 @@ internal sealed unsafe class GhostSpawner
             _registration = ParallelRuns.Register(_jobName, Path.GetFileName(_options.Command[0]), noTray: !tray, _options.Verbose ? Log : null,
                 exePath: app, audio: _options.AllowAudio ? "unmuted" : "muted");
             if (tray) TrayIcon.EnsureRunning(_options.Verbose ? Log : null);
-            if (_wpfSoftware) StartWatchdog("WPF render switch");
+            if (_wpfSoftware) StartWatchdog(Watchdog.WpfScope);
 
             _process = SuspendedProcess.Start(app, commandLine, _desktop.FullName, _options.Verbose ? Log : null);
             try
@@ -111,7 +111,7 @@ internal sealed unsafe class GhostSpawner
             _instance = InstanceCheck.Start(_process.ProcessHandle, _process.ProcessId, _desktop, _job, _options.Verbose ? Log : null);
             // Started before the process runs, so its first audio session is caught within one poll. With --allow-audio
             // it only tracks the job's sessions, so that the tray icon's Mute can still silence the run later.
-            _audio = new AudioMuter(_job, _options.Verbose ? Log : null, onJournaled: () => StartWatchdog("muted audio"), startMuted: !_options.AllowAudio);
+            _audio = new AudioMuter(_job, _options.Verbose ? Log : null, onJournaled: () => StartWatchdog(Watchdog.AudioScope), startMuted: !_options.AllowAudio);
             _audio.MutingChanged = OnMutingChanged;
             _audio.Start();
             StartAudioControl();
@@ -135,62 +135,74 @@ internal sealed unsafe class GhostSpawner
     }
 
     /// <summary>
-    /// Starts the detached watchdog (see <see cref="Watchdog"/>) once, the first time this run records state that
-    /// must be undone, and waits up to 3 s until it holds the job's sessions. Failures are logged, never fatal.
+    /// Starts a detached watchdog (see <see cref="Watchdog"/>) the first time this run records state of that kind that
+    /// must be undone, and waits up to 3 s until it is ready. Failures are logged, never fatal.
+    ///
+    /// The audio watchdog starts under Explorer, so that it survives a kill of the caller's whole process tree: if it dies
+    /// too, nothing can unmute the app. It then sees the real HKCU, while a run inside a packaged app (an agent in the
+    /// Claude desktop app) reads and writes the package's private copy. The WPF switch lives in HKCU, so it has a
+    /// watchdog of its own that stays on this run's side.
     /// </summary>
-    private void StartWatchdog(string reason)
+    private void StartWatchdog(string scope)
     {
         lock (_watchdogLock)
         {
-            if (_watchdogStarted || _cleanedUp || Watchdog.Disabled) return;
-            _watchdogStarted = true;
+            if (_cleanedUp || Watchdog.Disabled || _watchdogs.Any(w => w.Scope == scope)) return;
             try
             {
                 string ready = $@"Local\GhostSpawn.WatchdogReady.{Guid.NewGuid():N}";
                 string release = $@"Local\GhostSpawn.WatchdogRelease.{Guid.NewGuid():N}";
                 using var readyEvent = new EventWaitHandle(false, EventResetMode.ManualReset, ready);
-                _watchdogRelease = new EventWaitHandle(false, EventResetMode.ManualReset, release);
+                var releaseEvent = new EventWaitHandle(false, EventResetMode.ManualReset, release);
                 string exe = Environment.ProcessPath ?? throw new InvalidOperationException("own path unknown");
                 string cmd = $"{CommandLineBuilder.Quote(exe)} --watchdog {Environment.ProcessId} {CommandLineBuilder.Quote(_jobName)} " +
-                             $"{CommandLineBuilder.Quote(ready)} {CommandLineBuilder.Quote(release)}";
-                uint pid = DetachedProcess.Start(exe, cmd, out bool brokeAway);
-                _watchdogProcess = Win32Process.OpenProcess(Win32Process.SYNCHRONIZE, false, pid);
-                _watchdogPid = pid;
+                             $"{CommandLineBuilder.Quote(ready)} {CommandLineBuilder.Quote(release)} {scope}";
+                uint pid;
+                DetachedPlacement placement;
+                try { pid = DetachedProcess.Start(exe, cmd, out placement, underExplorer: scope == Watchdog.AudioScope); }
+                catch { releaseEvent.Dispose(); throw; }
+                _watchdogs.Add(new RunningWatchdog(scope, pid, Win32Process.OpenProcess(Win32Process.SYNCHRONIZE, false, pid), releaseEvent));
                 bool ok = readyEvent.WaitOne(3000);
-                Log($"watchdog pid {pid} started for {reason} ({(brokeAway ? "outside our job" : "breakaway not allowed: inside the caller's job")}), " +
-                    (ok ? "ready" : "not ready after 3 s"));
+                string where = placement switch
+                {
+                    DetachedPlacement.UnderExplorer => "under Explorer, outside the caller's process tree",
+                    DetachedPlacement.OutsideJob => "outside our job",
+                    _ => "breakaway not allowed: inside the caller's job",
+                };
+                Log($"watchdog pid {pid} started for {(scope == Watchdog.AudioScope ? "muted audio" : "WPF render switch")} ({where}), {(ok ? "ready" : "not ready after 3 s")}");
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine($"ghostspawn: could not start the watchdog ({ex.Message}); if ghostspawn is killed, the next run repairs the audio");
+                Console.Error.WriteLine($"ghostspawn: could not start the {scope} watchdog ({ex.Message}); if ghostspawn is killed, the next run repairs its changes");
             }
         }
     }
 
     /// <summary>
-    /// Normal shutdown, after the job's processes are gone and their audio sessions expired: lets the watchdog exit and
-    /// waits until it has, so that it no longer holds the job's audio sessions. Then ghostspawn's own release, right after
+    /// Normal shutdown, after the job's processes are gone and their audio sessions expired: lets the watchdogs exit and
+    /// waits until they have, so that none still holds the job's audio sessions. Then ghostspawn's own release, right after
     /// its unmute, is the last one, which makes the audio service apply the unmute before ghostspawn returns.
     /// If ghostspawn is killed after this point, the journal entries stay and the next run repairs them.
     /// </summary>
-    private void ReleaseWatchdog()
+    private void ReleaseWatchdogs()
     {
         lock (_watchdogLock)
         {
-            if (_watchdogRelease is null) return;
-            _watchdogRelease.Set();
-            if (_watchdogProcess != 0)
+            foreach (var w in _watchdogs) w.Release.Set();
+            foreach (var w in _watchdogs)
             {
-                var sw = Stopwatch.StartNew();
-                uint r = Win32Process.WaitForSingleObject(_watchdogProcess, 3000);
-                Log(r == Win32Process.WAIT_TIMEOUT
-                    ? $"watchdog pid {_watchdogPid} did not exit within 3 s after its release"
-                    : $"watchdog pid {_watchdogPid} released, exited after {sw.ElapsedMilliseconds} ms");
-                Win32Process.CloseHandle(_watchdogProcess);
-                _watchdogProcess = 0;
+                if (w.Process != 0)
+                {
+                    var sw = Stopwatch.StartNew();
+                    uint r = Win32Process.WaitForSingleObject(w.Process, 3000);
+                    Log(r == Win32Process.WAIT_TIMEOUT
+                        ? $"watchdog pid {w.Pid} did not exit within 3 s after its release"
+                        : $"watchdog pid {w.Pid} released, exited after {sw.ElapsedMilliseconds} ms");
+                    Win32Process.CloseHandle(w.Process);
+                }
+                w.Release.Dispose();
             }
-            _watchdogRelease.Dispose();
-            _watchdogRelease = null;
+            _watchdogs.Clear();
         }
     }
 
@@ -318,7 +330,7 @@ internal sealed unsafe class GhostSpawner
                     // The WPF switch first: the audio restore below lets the watchdog go, which would otherwise repair it.
                     ReleaseWpf();
                     // After the kill: restoring the original mute state cannot let any sound through now.
-                    if (_audio is not null) _audio.BeforeRestore = ReleaseWatchdog;
+                    if (_audio is not null) _audio.BeforeRestore = ReleaseWatchdogs;
                     _audio?.RestoreAndStop();
                     _job.Dispose();
                     Log("job handle closed");

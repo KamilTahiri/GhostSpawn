@@ -50,9 +50,9 @@ const string Usage = """
 // Internal: the notification-area icon that runs start on demand (see TrayIcon.cs).
 if (args is ["--tray"]) return TrayIcon.Run();
 
-// Internal: the detached helper a run starts to clean up after itself if it is killed (see Watchdog.cs).
-if (args.Length is 4 or 5 && args[0] == "--watchdog" && int.TryParse(args[1], NumberStyles.None, CultureInfo.InvariantCulture, out int parentPid))
-    return Watchdog.Run(parentPid, args[2], args[3], args.Length == 5 ? args[4] : null);
+// Internal: a detached helper a run starts to clean up after itself if it is killed (see Watchdog.cs).
+if (args.Length == 6 && args[0] == "--watchdog" && int.TryParse(args[1], NumberStyles.None, CultureInfo.InvariantCulture, out int parentPid))
+    return Watchdog.Run(parentPid, args[2], args[3], args[4], args[5]);
 
 string? desktop = null, screenshot = null;
 TimeSpan? timeout = null;

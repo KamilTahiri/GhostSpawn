@@ -16,6 +16,7 @@ internal static unsafe partial class Win32Process
 
     public const uint SYNCHRONIZE = 0x00100000;
     public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    public const uint PROCESS_CREATE_PROCESS = 0x0080;
 
     public const uint STARTF_USESTDHANDLES = 0x00000100;
 
@@ -26,6 +27,7 @@ internal static unsafe partial class Win32Process
     public const uint DUPLICATE_SAME_ACCESS = 0x00000002;
 
     public static readonly nint PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002;
+    public static readonly nint PROC_THREAD_ATTRIBUTE_PARENT_PROCESS = 0x00020000;
 
     public const uint INFINITE = 0xFFFFFFFF;
     public const uint WAIT_OBJECT_0 = 0x00000000;
@@ -274,6 +276,9 @@ internal sealed unsafe class SuspendedProcess : IDisposable
     }
 }
 
+/// <summary>Where <see cref="DetachedProcess"/> could start a process, best first.</summary>
+internal enum DetachedPlacement { UnderExplorer, OutsideJob, CallersJob }
+
 internal static unsafe class DetachedProcess
 {
     /// <summary>
@@ -283,37 +288,106 @@ internal static unsafe class DetachedProcess
     /// job forbids breakaway, it is started inside that job instead. Returns the pid.
     /// </summary>
     /// <param name="desktop">Desktop to start it on (e.g. WinSta0\Default); null: the caller's.</param>
-    public static uint Start(string exe, string commandLine, out bool brokeAway, string? desktop = null)
+    /// <param name="underExplorer">First try to start it as a child of the user's Explorer
+    /// (PROC_THREAD_ATTRIBUTE_PARENT_PROCESS). It is then in none of our jobs, even one that forbids breakaway, and
+    /// not in our process tree, so neither a job kill nor a kill by parent pid (taskkill /T) reaches it. It also leaves
+    /// a packaged (MSIX) caller's container: it sees the real HKCU, not the package's private copy.</param>
+    public static uint Start(string exe, string commandLine, out DetachedPlacement placement, string? desktop = null, bool underExplorer = false)
+    {
+        if (underExplorer && TryStartUnderExplorer(exe, commandLine, desktop) is { } child)
+        {
+            placement = DetachedPlacement.UnderExplorer;
+            return child;
+        }
+        foreach (bool breakaway in new[] { true, false })
+        {
+            uint pid = Create(exe, commandLine, desktop, breakaway ? Win32Process.CREATE_BREAKAWAY_FROM_JOB : 0, 0);
+            if (pid != 0)
+            {
+                placement = breakaway ? DetachedPlacement.OutsideJob : DetachedPlacement.CallersJob;
+                return pid;
+            }
+            if (!breakaway || Marshal.GetLastPInvokeError() != Win32Process.ERROR_ACCESS_DENIED)
+                throw Win32Error.Last($"CreateProcessW({exe})");
+        }
+        throw new InvalidOperationException("unreachable");
+    }
+
+    /// <summary>
+    /// Null if there is no Explorer in this session we may use. Not used when elevated: the child gets Explorer's
+    /// token, and without elevation it could not open this process or its job.
+    /// </summary>
+    private static uint? TryStartUnderExplorer(string exe, string commandLine, string? desktop)
+    {
+        if (Environment.IsPrivilegedProcess) return null;
+        string shell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+        int session;
+        using (var self = System.Diagnostics.Process.GetCurrentProcess()) session = self.SessionId;
+        uint started = 0;
+        foreach (var p in System.Diagnostics.Process.GetProcessesByName("explorer"))
+        {
+            using (p)
+            {
+                if (started != 0 || p.SessionId != session) continue;
+                nint parent = Win32Process.OpenProcess(Win32Process.PROCESS_CREATE_PROCESS | Win32Process.PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)p.Id);
+                if (parent == 0) continue; // another user's, or we run with fewer rights
+                try
+                {
+                    if (string.Equals(Win32Process.ImagePath(parent), shell, StringComparison.OrdinalIgnoreCase))
+                        started = Create(exe, commandLine, desktop, 0, parent);
+                }
+                finally { Win32Process.CloseHandle(parent); }
+            }
+        }
+        return started != 0 ? started : null;
+    }
+
+    /// <summary>CreateProcessW; returns the pid, or 0 with the error in Marshal.GetLastPInvokeError.</summary>
+    /// <param name="parent">Handle of the process to use as the parent; 0: this process.</param>
+    private static uint Create(string exe, string commandLine, string? desktop, uint extraFlags, nint parent)
     {
         char[] cmd = new char[commandLine.Length + 1];
         commandLine.CopyTo(0, cmd, 0, commandLine.Length);
         string dir = Environment.SystemDirectory;
-        uint baseFlags = Win32Process.DETACHED_PROCESS | Win32Process.CREATE_NO_WINDOW | Win32Process.CREATE_NEW_PROCESS_GROUP;
-        foreach (bool breakaway in new[] { true, false })
+        uint flags = Win32Process.DETACHED_PROCESS | Win32Process.CREATE_NO_WINDOW | Win32Process.CREATE_NEW_PROCESS_GROUP | extraFlags;
+        var si = new Win32Process.STARTUPINFOEXW();
+        si.StartupInfo.cb = (uint)sizeof(Win32Process.STARTUPINFOW);
+        nint attrList = 0;
+        try
         {
-            var si = new Win32Process.STARTUPINFOEXW();
-            si.StartupInfo.cb = (uint)sizeof(Win32Process.STARTUPINFOW);
+            if (parent != 0)
+            {
+                nuint size = 0;
+                Win32Process.InitializeProcThreadAttributeList(0, 1, 0, ref size); // size query: fails by design
+                nint buffer = Marshal.AllocHGlobal((nint)size);
+                if (!Win32Process.InitializeProcThreadAttributeList(buffer, 1, 0, ref size)) { Marshal.FreeHGlobal(buffer); return 0; }
+                attrList = buffer;
+                if (!Win32Process.UpdateProcThreadAttribute(attrList, 0, Win32Process.PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, &parent, (nuint)sizeof(nint), 0, 0))
+                    return 0;
+                si.StartupInfo.cb = (uint)sizeof(Win32Process.STARTUPINFOEXW);
+                si.lpAttributeList = attrList;
+                flags |= Win32Process.EXTENDED_STARTUPINFO_PRESENT;
+            }
             var pi = new Win32Process.PROCESS_INFORMATION();
-            uint flags = baseFlags | (breakaway ? Win32Process.CREATE_BREAKAWAY_FROM_JOB : 0);
-            bool ok;
             fixed (char* app = exe)
             fixed (char* c = cmd)
             fixed (char* d = dir)
             fixed (char* desk = desktop)
             {
                 si.StartupInfo.lpDesktop = (nint)desk;
-                ok = Win32Process.CreateProcess(app, c, 0, 0, bInheritHandles: false, flags, 0, d, &si, &pi);
+                if (!Win32Process.CreateProcess(app, c, 0, 0, bInheritHandles: false, flags, 0, d, &si, &pi)) return 0;
             }
-            if (ok)
-            {
-                Win32Process.CloseHandle(pi.hThread);
-                Win32Process.CloseHandle(pi.hProcess);
-                brokeAway = breakaway;
-                return pi.dwProcessId;
-            }
-            if (!breakaway || Marshal.GetLastPInvokeError() != Win32Process.ERROR_ACCESS_DENIED)
-                throw Win32Error.Last($"CreateProcessW({exe})");
+            Win32Process.CloseHandle(pi.hThread);
+            Win32Process.CloseHandle(pi.hProcess);
+            return pi.dwProcessId;
         }
-        throw new InvalidOperationException("unreachable");
+        finally
+        {
+            if (attrList != 0)
+            {
+                Win32Process.DeleteProcThreadAttributeList(attrList);
+                Marshal.FreeHGlobal(attrList);
+            }
+        }
     }
 }
