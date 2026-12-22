@@ -124,6 +124,8 @@ function Signal($proc, [string]$kind) {
     return $false
 }
 function InfoAudio($proc) { $e = RunEntry $proc; if ($e) { "$(@(Get-Content ([IO.Path]::ChangeExtension($e.FullName, '.info')) -ErrorAction SilentlyContinue) | Where-Object { $_ -match '^audio=' })" -replace '^audio=' } }
+# The run publishes its state just after the change, later on a loaded machine: poll for up to 5 s.
+function Wait-Info($proc, [string]$state) { for ($i = 0; $i -lt 100 -and (InfoAudio $proc) -ne $state; $i++) { Start-Sleep -Milliseconds 50 }; InfoAudio $proc }
 function Wait-State([uint32]$procId, [bool]$muted) {
     for ($i = 0; $i -lt 60; $i++) { $m = MuteOf $procId; if ($m.Count -and -not ($m -contains (-not $muted))) { return $m }; Start-Sleep -Milliseconds 50 }
     return MuteOf $procId
@@ -137,12 +139,10 @@ $m = Wait-Muted $child
 Check ($m.Count -gt 0 -and -not ($m -contains $false)) "toggle: starts muted ($($m -join ',')), .info says '$(InfoAudio $g)'"
 $ok = Signal $g 'Unmute'; $m = Wait-State $child $false
 Check ($ok -and $m.Count -gt 0 -and -not ($m -contains $true)) "toggle: the Unmute event unmutes the running session ($($m -join ','))"
-Start-Sleep -Milliseconds 300
-Check ((InfoAudio $g) -eq 'unmuted') "toggle: the run publishes audio=unmuted for the flyout ('$(InfoAudio $g)')"
+Check ((Wait-Info $g 'unmuted') -eq 'unmuted') "toggle: the run publishes audio=unmuted for the flyout ('$(InfoAudio $g)')"
 $ok = Signal $g 'Mute'; $m = Wait-State $child $true
 Check ($ok -and $m.Count -gt 0 -and -not ($m -contains $false)) "toggle: the Mute event mutes it again ($($m -join ','))"
-Start-Sleep -Milliseconds 300
-Check ((InfoAudio $g) -eq 'muted') "toggle: the run publishes audio=muted again ('$(InfoAudio $g)')"
+Check ((Wait-Info $g 'muted') -eq 'muted') "toggle: the run publishes audio=muted again ('$(InfoAudio $g)')"
 $null = Signal $g 'Unmute'; $null = Wait-State $child $false; $null = Signal $g 'Mute'; $null = Wait-State $child $true   # toggled 4 times in all
 $null = Signal $g 'Stop'; $g.WaitForExit()
 Check ($g.ExitCode -eq 130) "toggle: the run stops with 130 (got $($g.ExitCode))"
@@ -156,7 +156,7 @@ $m = Wait-Session $child; Start-Sleep -Milliseconds 300; $m = MuteOf $child
 Check ($m.Count -gt 0 -and -not ($m -contains $true) -and (InfoAudio $g) -eq 'unmuted') "toggle -a: starts unmuted, .info audio=$(InfoAudio $g) ($($m -join ','))"
 $ok = Signal $g 'Mute'; $m = Wait-State $child $true
 Check ($ok -and $m.Count -gt 0 -and -not ($m -contains $false)) "toggle -a: the Mute event mutes a run started with --allow-audio ($($m -join ','))"
-Start-Sleep -Milliseconds 300
+for ($i = 0; $i -lt 100 -and -not (AppInJournal); $i++) { Start-Sleep -Milliseconds 50 }
 Check (AppInJournal) "toggle -a: that mute is journaled (so a kill still gets it restored)"
 $null = Signal $g 'Stop'; $g.WaitForExit()
 Check (-not (AppInJournal)) "toggle -a: journal clean after the run"
