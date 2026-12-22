@@ -46,6 +46,8 @@ internal sealed partial class AudioMuter
 {
     private static readonly Guid EventContext = new("6a1f4c3e-8b7d-4e52-9c0a-2f5d7e9b1c48"); // "ghostspawn"
     private const int SafetyPollMs = 500;
+    private const int CallbackLockMs = 100;   // OnSessionCreated: longest wait for _gate before the audio thread takes over
+    private const int LateCallbackPolls = 4;   // the skipped session shows up in the next enumeration or shortly after
     private const int DeviceRefreshPolls = 4; // look for new playback endpoints every ~2 s
     private const int TrackPollMs = 5000;     // track-only (watchdog): notifications do the work, a slow poll for new devices
     private const int RegistrySettleMs = 250; // after the restore: watch Windows' persisted state for a late write of a dying session
@@ -72,6 +74,7 @@ internal sealed partial class AudioMuter
     private bool _muting;                               // under _gate: new and tracked job sessions are muted
     private bool _jobQueryFailedNoted;
     private int _pollRound;
+    private int _latePolls;   // > 0: a callback was skipped, so a session these polls see first is a new one
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private Thread? _thread;
     private nint _sinkPtr;   // our IAudioSessionNotification, as handed to the session managers
@@ -207,6 +210,7 @@ internal sealed partial class AudioMuter
                     if (storeChanged) store!.Arm(); // before reading it, so a change made meanwhile signals again
                     if (!_trackOnly && (storeChanged || refresh)) GuardPersisted();
                     PruneOutside();
+                    if (Volatile.Read(ref _latePolls) > 0) Interlocked.Decrement(ref _latePolls);
                 }
                 catch (Exception ex)
                 {
@@ -308,7 +312,11 @@ internal sealed partial class AudioMuter
         DetachEndpoints(ids.Select(d => d.Id).ToHashSet(StringComparer.OrdinalIgnoreCase));
         foreach (var (id, device) in ids)
         {
-            lock (_gate) { if (_managers.ContainsKey(id)) { EnumerateExisting(_managers[id], "poll"); continue; } }
+            // Enumerate outside the lock: Windows holds a lock of its own while it lists sessions and while it reports a new
+            // one, and that report (OnSessionCreated) needs _gate. Holding _gate here deadlocked the two (see audio-stress.ps1).
+            IAudioSessionManager2? known;
+            lock (_gate) _managers.TryGetValue(id, out known);
+            if (known is not null) { EnumerateExisting(known, "poll"); continue; }
             if (device.Activate(typeof(IAudioSessionManager2).GUID, CLSCTX_ALL, 0, out nint p) < 0) continue;
             var manager = Wrap<IAudioSessionManager2>(p);
 
@@ -403,6 +411,9 @@ internal sealed partial class AudioMuter
     internal void OnSessionCreated(nint newSession)
     {
         if (_stopping || newSession == 0) return;
+        // Never wait for _gate without a limit here: Windows holds its own audio lock during this call, and the thread that
+        // has _gate may be waiting for that one. When it is busy, the audio thread enumerates the sessions right after.
+        if (!Monitor.TryEnter(_gate, CallbackLockMs)) { Volatile.Write(ref _latePolls, LateCallbackPolls); _wake.Set(); return; }
         try
         {
             // The pointer is an IAudioSessionControl; the cast QueryInterfaces for IAudioSessionControl2.
@@ -414,6 +425,7 @@ internal sealed partial class AudioMuter
         {
             _log?.Invoke($"audio: OnSessionCreated failed: {ex.Message}");
         }
+        finally { Monitor.Exit(_gate); }
     }
 
     private void Handle(IAudioSessionControl2 session, string via, ref HashSet<uint>? pids)
@@ -523,7 +535,7 @@ internal sealed partial class AudioMuter
             _outside[instance] = entry;
 
             if (!entry.Muted) return;
-            bool inherited = via == "notification"                                     // a new session, not one that already existed
+            bool inherited = (via == "notification" || (via == "poll" && Volatile.Read(ref _latePolls) > 0)) // a new session, not one that already existed
                 && _appOriginallyMuted.TryGetValue(appKey, out bool wasMuted) && !wasMuted // an app ghostspawn muted, unmuted before
                 && !_userMutedPids.Contains(pid);                                       // the user has not muted this process
             if (!inherited)

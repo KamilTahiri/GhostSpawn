@@ -11,6 +11,7 @@ powershell -ExecutionPolicy Bypass -File tests\screenshot-tests.ps1
 | Script | What it checks |
 |---|---|
 | `verify.ps1` | Notepad runs on the hidden desktop: no visible window, focus never taken, exit code 124, no process left |
+| `audio-stress.ps1` | Three runs are muted and unmuted ~40 times a second while other processes keep opening audio sessions: every run must still answer toggles, restore the mute and leave no journal entry (catches deadlocks between ghostspawn and the audio service's callbacks) |
 | `cli-test.ps1` | `--version` and `-V` print `ghostspawn <version>+<commit>` to stdout only and exit 0, `--help` lists them, `-v` is still verbose, an unknown option exits 125 |
 | `signals-test.ps1` | Ctrl+Break exits with 130 and leaves nothing behind; a hard kill of ghostspawn still kills the tree |
 | `screenshot-tests.ps1` | Exact colours from Edge; a MessageBox above its parent with no DPI bands; a screen-wide WPF window whose 5 columns and edge markers must all be present; restore and crash repair of the WPF switch (by the watchdog, and by the next run without one) |
