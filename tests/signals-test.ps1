@@ -21,6 +21,8 @@ public static class K {
 '@
 $failed = 0
 function Check($ok, $text) { if ($ok) { "PASS $text" } else { "FAIL $text"; $script:failed++ } }
+# A terminated process can stay listed briefly while Windows tears it down (longer under load): poll for up to 3 s.
+function Wait-NoNotepads($before) { for ($i = 0; $i -lt 30 -and (New-Notepads $before) -gt 0; $i++) { Start-Sleep -Milliseconds 100 }; New-Notepads $before }
 function New-Notepads($before) { @(Get-Process notepad -ErrorAction SilentlyContinue | Where-Object { $before -notcontains $_.Id }).Count }
 
 $before = @(Get-Process notepad -ErrorAction SilentlyContinue).Id
@@ -29,14 +31,14 @@ Start-Sleep 2
 $running = New-Notepads $before
 [void][K]::GenerateConsoleCtrlEvent(1, [uint32]$pi.pid)
 [void][K]::WaitForSingleObject($pi.hp, 10000); $code = 0; [void][K]::GetExitCodeProcess($pi.hp, [ref]$code)
-Start-Sleep -Milliseconds 300
-Check ($running -gt 0 -and $code -eq 130 -and (New-Notepads $before) -eq 0) "Ctrl+Break: exit $code, notepad running before: $running, left after: $(New-Notepads $before)"
+$left = Wait-NoNotepads $before
+Check ($running -gt 0 -and $code -eq 130 -and $left -eq 0) "Ctrl+Break: exit $code, notepad running before: $running, left after: $left"
 
 $before = @(Get-Process notepad -ErrorAction SilentlyContinue).Id
 $pi = [K]::Start("`"$Exe`" --wait-all -- notepad.exe")
 Start-Sleep 2
 $running = New-Notepads $before
 Stop-Process -Id $pi.pid -Force
-Start-Sleep -Milliseconds 500
-Check ($running -gt 0 -and (New-Notepads $before) -eq 0) "hard kill of ghostspawn: notepad running before: $running, left after: $(New-Notepads $before)"
+$left = Wait-NoNotepads $before
+Check ($running -gt 0 -and $left -eq 0) "hard kill of ghostspawn: notepad running before: $running, left after: $left"
 exit $failed

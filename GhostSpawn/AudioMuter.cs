@@ -128,9 +128,11 @@ internal sealed partial class AudioMuter
         _wake.Set();
     }
 
-    /// <summary>Normal mode: called on the restore, once the sessions of the killed processes have expired and before
-    /// they are unmuted (ghostspawn lets its watchdog go there, so that its own release is the last one).</summary>
-    public Action? BeforeRestore { get; set; }
+    /// <summary>Normal mode: called on the restore, right after the sessions were unmuted and before this process lets go of
+    /// them (ghostspawn makes its watchdog let go there, so that its own release is the last one). Not before the unmute: a
+    /// kill of the process tree (taskkill /T) ends the app first, so ghostspawn is already in here when it is killed too,
+    /// and the watchdog must still hold the sessions then.</summary>
+    public Action? BeforeRelease { get; set; }
 
     /// <summary>Set once every playback endpoint has been enumerated and is being watched.</summary>
     public ManualResetEventSlim Ready { get; } = new(false);
@@ -413,7 +415,13 @@ internal sealed partial class AudioMuter
         if (_stopping || newSession == 0) return;
         // Never wait for _gate without a limit here: Windows holds its own audio lock during this call, and the thread that
         // has _gate may be waiting for that one. When it is busy, the audio thread enumerates the sessions right after.
-        if (!Monitor.TryEnter(_gate, CallbackLockMs)) { Volatile.Write(ref _latePolls, LateCallbackPolls); _wake.Set(); return; }
+        if (!Monitor.TryEnter(_gate, CallbackLockMs)) 
+        {
+            Volatile.Write(ref _latePolls, LateCallbackPolls);
+            _wake.Set();
+            _log?.Invoke("audio: a new session was reported while the audio thread was busy: left to its next look");
+            return;
+        }
         try
         {
             // The pointer is an IAudioSessionControl; the cast QueryInterfaces for IAudioSessionControl2.
@@ -634,13 +642,13 @@ internal sealed partial class AudioMuter
                 PersistedCleared += reg.Cleared;
                 _restoredApps.UnionWith(only.Where(a => !reg.Failed.Contains(a)));
             }
+            else ReleaseSessions(all); // only letting go: ghostspawn has unmuted them itself
             return;
         }
         int restored = 0, failed = 0;
         var failedApps = new HashSet<string>(cmp);
         // Apps whose process died while ghostspawn had their session muted: the audio service recorded them as muted.
         string[] diedMuted = all.Where(m => !m.OriginallyMuted && dead.Contains(m.Pid)).Select(m => m.AppKey).Distinct(cmp).ToArray();
-        if (all.Length > 0) BeforeRestore?.Invoke();
         DateTime unmutedAt = DateTime.UtcNow;
         foreach (var m in all)
         {
@@ -649,6 +657,7 @@ internal sealed partial class AudioMuter
             restored++;
             _restoredApps.Add(m.AppKey);
         }
+        if (all.Length > 0) BeforeRelease?.Invoke();
         ReleaseSessions(all);
 
         // The processes are gone, and a session can expire with them, so SetMute(false) does not always reach the

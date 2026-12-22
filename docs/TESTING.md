@@ -8,6 +8,9 @@ checks.
 powershell -ExecutionPolicy Bypass -File tests\screenshot-tests.ps1
 ```
 
+Run `screenshot-tests.ps1` and `parallel-test.ps1` while no other ghostspawn runs: they check leftovers of a killed run that any
+other run repairs when it starts.
+
 | Script | What it checks |
 |---|---|
 | `verify.ps1` | Notepad runs on the hidden desktop: no visible window, focus never taken, exit code 124, no process left |

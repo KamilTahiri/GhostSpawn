@@ -28,6 +28,8 @@ internal sealed unsafe class GhostSpawner
 
     private static GhostSpawner? s_current;
 
+    private const int AudioReadyMs = 3000; // normally some 100 ms
+
     private readonly GhostSpawnOptions _options;
     private readonly ManualResetEvent _cancel = new(false);
     private readonly ManualResetEvent _cleanupDone = new(false);
@@ -53,8 +55,9 @@ internal sealed unsafe class GhostSpawner
     private readonly object _watchdogLock = new();
     private readonly List<RunningWatchdog> _watchdogs = []; // under _watchdogLock; at most one per scope
 
-    /// <param name="Release">Set on a normal shutdown: the watchdog exits (see <see cref="ReleaseWatchdogs"/>).</param>
-    private sealed record RunningWatchdog(string Scope, uint Pid, nint Process, EventWaitHandle Release);
+    /// <param name="Release">Set on a normal shutdown: the watchdog lets go of the audio sessions (see <see cref="ReleaseWatchdogs"/>).</param>
+    /// <param name="Released">Set by the watchdog once it has.</param>
+    private sealed record RunningWatchdog(string Scope, uint Pid, EventWaitHandle Release, EventWaitHandle Released);
 
     public GhostSpawner(GhostSpawnOptions options) => _options = options;
 
@@ -118,6 +121,8 @@ internal sealed unsafe class GhostSpawner
             Log(_options.AllowAudio
                 ? "audio: --allow-audio: the job's sessions are not muted (the tray icon can mute them)"
                 : "audio: muting sessions of processes in the job (--allow-audio to disable)");
+            // Listening before the app runs: otherwise a session it opens meanwhile is only found by a poll, already playing.
+            if (!_options.AllowAudio && !_audio.Ready.Wait(AudioReadyMs)) Log($"audio: not watching every device yet after {AudioReadyMs} ms; starting the command anyway");
             _process.Resume();
             _resumedAt = Stopwatch.GetTimestamp();
             Log("ResumeThread ok");
@@ -155,14 +160,15 @@ internal sealed unsafe class GhostSpawner
                 string release = $@"Local\GhostSpawn.WatchdogRelease.{Guid.NewGuid():N}";
                 using var readyEvent = new EventWaitHandle(false, EventResetMode.ManualReset, ready);
                 var releaseEvent = new EventWaitHandle(false, EventResetMode.ManualReset, release);
+                var releasedEvent = new EventWaitHandle(false, EventResetMode.ManualReset, release + Watchdog.ReleasedSuffix);
                 string exe = Environment.ProcessPath ?? throw new InvalidOperationException("own path unknown");
                 string arguments = $"--watchdog {Environment.ProcessId} {CommandLineBuilder.Quote(_jobName)} " +
                              $"{CommandLineBuilder.Quote(ready)} {CommandLineBuilder.Quote(release)} {scope}";
                 uint pid;
                 DetachedPlacement placement;
                 try { pid = DetachedProcess.StartOrphan(exe, arguments, explorerFallback: scope == Watchdog.AudioScope, out placement); }
-                catch { releaseEvent.Dispose(); throw; }
-                _watchdogs.Add(new RunningWatchdog(scope, pid, Win32Process.OpenProcess(Win32Process.SYNCHRONIZE, false, pid), releaseEvent));
+                catch { releaseEvent.Dispose(); releasedEvent.Dispose(); throw; }
+                _watchdogs.Add(new RunningWatchdog(scope, pid, releaseEvent, releasedEvent));
                 bool ok = readyEvent.WaitOne(3000);
                 string where = placement switch
                 {
@@ -180,28 +186,27 @@ internal sealed unsafe class GhostSpawner
     }
 
     /// <summary>
-    /// Normal shutdown, after the job's processes are gone and their audio sessions expired: lets the watchdogs exit and
-    /// waits until they have, so that none still holds the job's audio sessions. Then ghostspawn's own release, right after
-    /// its unmute, is the last one, which makes the audio service apply the unmute before ghostspawn returns.
-    /// If ghostspawn is killed after this point, the journal entries stay and the next run repairs them.
+    /// Normal shutdown, once the audio sessions of the ended processes are unmuted: makes the audio watchdog let go of them
+    /// and waits until it has. Then ghostspawn's own release, right after, is the last one, which makes the audio service
+    /// apply the unmute before ghostspawn returns. The watchdogs stay until ghostspawn has exited: if it is killed before
+    /// that, they still clean up its journals.
     /// </summary>
     private void ReleaseWatchdogs()
     {
         lock (_watchdogLock)
         {
-            foreach (var w in _watchdogs) w.Release.Set();
             foreach (var w in _watchdogs)
             {
-                if (w.Process != 0)
+                if (w.Scope == Watchdog.AudioScope)
                 {
                     var sw = Stopwatch.StartNew();
-                    uint r = Win32Process.WaitForSingleObject(w.Process, 3000);
-                    Log(r == Win32Process.WAIT_TIMEOUT
-                        ? $"watchdog pid {w.Pid} did not exit within 3 s after its release"
-                        : $"watchdog pid {w.Pid} released, exited after {sw.ElapsedMilliseconds} ms");
-                    Win32Process.CloseHandle(w.Process);
+                    w.Release.Set();
+                    Log(w.Released.WaitOne(3000)
+                        ? $"watchdog pid {w.Pid} released the audio sessions after {sw.ElapsedMilliseconds} ms"
+                        : $"watchdog pid {w.Pid} did not release the audio sessions within 3 s");
                 }
                 w.Release.Dispose();
+                w.Released.Dispose();
             }
             _watchdogs.Clear();
         }
@@ -331,7 +336,7 @@ internal sealed unsafe class GhostSpawner
                     // The WPF switch first: the audio restore below lets the watchdog go, which would otherwise repair it.
                     ReleaseWpf();
                     // After the kill: restoring the original mute state cannot let any sound through now.
-                    if (_audio is not null) _audio.BeforeRestore = ReleaseWatchdogs;
+                    if (_audio is not null) _audio.BeforeRelease = ReleaseWatchdogs;
                     _audio?.RestoreAndStop();
                     _job.Dispose();
                     Log("job handle closed");

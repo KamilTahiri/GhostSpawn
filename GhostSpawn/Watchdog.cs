@@ -16,8 +16,8 @@ namespace GhostSpawn;
 ///    This is required: a session disappears as soon as its process dies, unless someone holds it, and only a
 ///    held session can still change the mute that Windows persists for the app;
 ///  * blocks on the parent process handle;
-///  * on a normal shutdown the parent sets the release event once its processes are gone, and the watchdog exits at
-///    once (dropping its session references), so the parent is the last holder when it unmutes;
+///  * on a normal shutdown the parent sets the release event once it has unmuted the sessions, and the watchdog drops its
+///    references to them, so the parent is the last holder; it then waits for the parent to exit;
 ///  * when the parent is gone: if it exited normally its journals are clean and the watchdog just exits. If not:
 ///    while the job's processes still run (only ghostspawn was killed), it ends the job first, still muted (its own job
 ///    handle kept KILL_ON_JOB_CLOSE from firing), so both kill paths continue the same way: wait until the processes
@@ -33,6 +33,9 @@ internal static class Watchdog
     public static bool Disabled => Environment.GetEnvironmentVariable("GHOSTSPAWN_NO_WATCHDOG") is "1" or "true";
 
     public const string AudioScope = "audio", WpfScope = "wpf";
+
+    /// <summary>The release event's name plus this: the event the watchdog sets once it holds no audio session any more.</summary>
+    public const string ReleasedSuffix = ".done";
 
     private const int RegistrySettleMs = 800; // watch briefly for a dying session's late registry write
     private const int CommitTimeoutMs = 12000; // the audio service commits ~5 s after a change; never wait forever
@@ -60,6 +63,7 @@ internal static class Watchdog
         EventWaitHandle? release = null;
         if (!EventWaitHandle.TryOpenExisting(releaseEvent, out release)) release = null;
         bool comOk = false;
+        DateTime? releasedAt = null;
         try
         {
             if (job is not null)
@@ -75,7 +79,16 @@ internal static class Watchdog
                 // 0% CPU until the parent exits or releases us.
                 using var parentExit = new ManualResetEvent(false) { SafeWaitHandle = new Microsoft.Win32.SafeHandles.SafeWaitHandle(parent, ownsHandle: false) };
                 WaitHandle[] waits = release is null ? [parentExit] : [parentExit, release];
-                if (WaitHandle.WaitAny(waits) == 1) return 0; // released: the process exit drops our session references
+                if (WaitHandle.WaitAny(waits) == 1)
+                {
+                    // Our parent has unmuted the sessions: let go of them. Then stay until it has exited. A kill of the process
+                    // tree can still hit it now, before it has cleaned the journal and seen the unmute committed.
+                    releasedAt = DateTime.UtcNow;
+                    tracker?.RestoreAndStop(new HashSet<string>());
+                    tracker = null;
+                    Signal(releaseEvent + ReleasedSuffix);
+                    parentExit.WaitOne();
+                }
             }
             ParallelRuns.Withdraw(parentPid); // a clean exit already did; a killed run could not
             if (!audio)
@@ -106,7 +119,7 @@ internal static class Watchdog
             }
             // The processes are gone (or going): the restore waits until they have exited and their sessions expired,
             // then unmutes the sessions it still holds; the registry below covers builds that persist the mute there.
-            DateTime unmutedAt = DateTime.UtcNow;
+            DateTime unmutedAt = releasedAt ?? DateTime.UtcNow;
             IReadOnlySet<string> restored = tracker?.RestoreAndStop(appSet) ?? new HashSet<string>();
 
             // Whatever happened to the sessions, clear the mute Windows persisted for the apps right away so the
@@ -126,7 +139,7 @@ internal static class Watchdog
             // A process that dies muted makes the audio service record the app as muted at once, and an unmute of its
             // expired session only takes effect at the service's next commit (~5 s; see PersistedMute). Stay until that
             // commit, so that "the watchdog has exited" means "the next start of the app is unmuted".
-            if (restored.Count > 0) PersistedMute.WaitForCommit(appSet, unmutedAt, CommitTimeoutMs, Log);
+            if (restored.Count > 0 || releasedAt is not null) PersistedMute.WaitForCommit(appSet, unmutedAt, CommitTimeoutMs, Log);
             return 0;
         }
         catch (Exception ex)

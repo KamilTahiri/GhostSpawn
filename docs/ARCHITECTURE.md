@@ -83,8 +83,8 @@ because they must live in different places:
 
 The audio watchdog holds the job's audio sessions (a session
 disappears with its process unless someone holds it) and waits on ghostspawn's process handle, using no CPU. When
-ghostspawn exits normally, ghostspawn lets the watchdog go before it restores the audio, so that ghostspawn itself holds
-the sessions last. When ghostspawn was killed, the watchdog ends the job if it still runs (the app dies muted, so
+ghostspawn exits normally, it unmutes the sessions and then makes the watchdog let go of them, so that ghostspawn itself holds
+the sessions last; the watchdog leaves once ghostspawn has exited. When ghostspawn was killed, the watchdog ends the job if it still runs (the app dies muted, so
 nothing is heard), waits until the processes are gone, unmutes their sessions (see below), clears any persisted mute
 in Windows' `Audio\PolicyConfig\PropertyStore` registry key, cleans the journal and exits. The watchdogs log to `%USERPROFILE%\.ghostspawn\watchdog.log`;
 `GHOSTSPAWN_NO_WATCHDOG=1` turns them off. If there is no watchdog, the next ghostspawn run repairs the leftovers.
