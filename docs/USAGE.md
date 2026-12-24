@@ -20,7 +20,7 @@ ghostspawn [options] -- <command> [args...]
 | `-v`, `--verbose` | Log the Win32 calls, desktop name, PIDs, windows on the hidden desktop, audio and cleanup steps to stderr. |
 | `-d`, `--desktop <name>` | Desktop name (default `GhostSpawn_<pid>_<guid>`, unique per run); an existing desktop with that name is reused, so parallel runs must not pass the same name. |
 | `-h`, `--help` | Show help. |
-| `-V`, `--version` | Print the version and the commit it was built from, e.g. `ghostspawn 0.4.2+1a2b3c4`, and exit with `0`. (Lowercase `-v` is `--verbose`.) |
+| `-V`, `--version` | Print the version and the commit it was built from, e.g. `ghostspawn 0.4.3+1a2b3c4`, and exit with `0`. (Lowercase `-v` is `--verbose`.) |
 
 If you leave out `--`, the first argument that is not an option starts the command.
 

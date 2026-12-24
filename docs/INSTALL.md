@@ -12,7 +12,7 @@ irm https://raw.githubusercontent.com/KamilTahiri/GhostSpawn/main/install.ps1 | 
 [`install.ps1`](../install.ps1) downloads the latest release for your machine (x64 or ARM64), refuses it unless its
 SHA-256 matches the release's `SHA256SUMS.txt`, puts `ghostspawn.exe` in `%LOCALAPPDATA%\Programs\GhostSpawn` and adds
 that folder to your user `PATH` if it is not there yet. Run it again to update. Read it first if you like: it is short.
-Saved as a file it takes `-Version v0.4.2`, `-InstallDir <dir>`, `-Arch x64|arm64` and `-NoPath`.
+Saved as a file it takes `-Version v0.4.3`, `-InstallDir <dir>`, `-Arch x64|arm64` and `-NoPath`.
 
 > **The binary is not code-signed.** Windows Defender SmartScreen may show "Windows protected your PC" the first
 > time you run it (choose *More info → Run anyway*). Files downloaded in a browser can also be unblocked with

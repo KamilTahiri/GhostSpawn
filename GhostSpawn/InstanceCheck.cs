@@ -110,7 +110,7 @@ internal sealed class InstanceCheck : IDisposable
                 {
                     Win32Process.CloseHandle(h);
                 }
-                if (ParallelRuns.IsInOtherRun(pid)) continue;
+                if (ParallelRuns.IsInOtherRun(pid) != false) continue;
                 found.Add(pid);
             }
         }

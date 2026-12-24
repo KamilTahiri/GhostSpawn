@@ -47,7 +47,8 @@ try {
         Check ($g.Proc.WaitForExit(25000) -and $g.Proc.ExitCode -eq 130) "stress: run $($g.Proc.Id) stops with 130"
         Check (-not (Select-String -Path $g.Err -Pattern 'restore did not finish' -Quiet)) "stress: run $($g.Proc.Id) restored the mute"
     }
-    Check (-not (Test-Path "$env:GHOSTSPAWN_HOME\audio-journal.json")) 'stress: no journal entry left'
+    $j = if (Test-Path "$env:GHOSTSPAWN_HOME\audio-journal.json") { Get-Content "$env:GHOSTSPAWN_HOME\audio-journal.json" -Raw | ConvertFrom-Json }
+    Check (@($j.apps | Where-Object { $_ }).Count + @($j.entries | Where-Object { $_ }).Count -eq 0) 'stress: no journal entry left'
 }
 finally {
     $env:GHOSTSPAWN_HOME, $env:GHOSTSPAWN_NO_TRAY = $saved

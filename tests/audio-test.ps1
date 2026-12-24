@@ -10,7 +10,7 @@ param(
     [switch]$SkipConcurrent,  # skip section 4 (two copies of the same exe, ~1 min)
     # Run only these parts (comma-separated). They share nothing but the journal, so several instances of this script,
     # each with its own part, can run at the same time.
-    [string]$Only = 'basic,toggle,late,watchdog,no-watchdog,tree-breakaway,tree-no-breakaway,tree-taskkill,tree-no-watchdog,concurrent'
+    [string]$Only = 'basic,toggle,late,watchdog,no-watchdog,tree-breakaway,tree-no-breakaway,tree-taskkill,tree-no-watchdog,concurrent,restart-kill-1-clean,restart-kill-1-killed,restart-kill-3-clean,restart-kill-3-killed,restart-clean,restart-outside'
 )
 $parts = $Only -split '[,\s]+' | Where-Object { $_ }
 function Part([string]$name) { $parts -contains $name }
@@ -130,7 +130,17 @@ function Wait-State([uint32]$procId, [bool]$muted) {
     for ($i = 0; $i -lt 60; $i++) { $m = MuteOf $procId; if ($m.Count -and -not ($m -contains (-not $muted))) { return $m }; Start-Sleep -Milliseconds 50 }
     return MuteOf $procId
 }
-function AppInJournal { $j = Join-Path $env:USERPROFILE '.ghostspawn\audio-journal.json'; (Test-Path $j) -and ((Get-Content $j -Raw) -match $AppRx) }
+$journal = Join-Path $env:USERPROFILE '.ghostspawn\audio-journal.json'
+# Apps ghostspawn still has to unmute: owned entries and ownerless leftovers. ("released" lists apps that are done.)
+# A parallel run may be replacing the file at this moment: try again, never take that for "no entry".
+function JournalApps {
+    for ($i = 0; Test-Path $journal; $i++) {
+        try { $j = Get-Content $journal -Raw -ErrorAction Stop | ConvertFrom-Json; return @(@($j.apps) + @($j.entries | ForEach-Object { $_.app }) | Where-Object { $_ }) }
+        catch { if ($i -ge 40) { throw }; Start-Sleep -Milliseconds 25 }
+    }
+    @()
+}
+function AppInJournal { @(JournalApps | Where-Object { $_ -match $AppRx }).Count -gt 0 }
 
 if (Part 'toggle') {
 New-App 'toggle'
@@ -196,9 +206,6 @@ Check ($after.Count -gt 0 -and -not ($after -contains $true)) "child: next norma
 }
 
 # --- 3. ghostspawn hard-killed while muted ----------------------------------------------------------------
-$journal = Join-Path $env:USERPROFILE '.ghostspawn\audio-journal.json'
-# Apps in the journal: owned entries (format 2) and ownerless leftovers.
-function JournalApps { if (Test-Path $journal) { $j = Get-Content $journal -Raw | ConvertFrom-Json; @($j.apps) + @($j.entries | ForEach-Object { $_.app }) | Where-Object { $_ } } else { @() } }
 function Wait-Log([string]$file, [string]$pattern) {
     for ($i = 0; $i -lt 200 -and -not (Select-String -Path $file -Pattern $pattern -Quiet -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 100 }
 }
@@ -444,6 +451,137 @@ if ((Part 'concurrent') -and -not $SkipConcurrent) {
     $log7 = @(Get-Content "$tmp\7.txt")
     Check (@($log7 | Where-Object { $_ -match 'unmuted' -and $_ -notmatch 'restored' }).Count -eq 0) "user-muted: ghostspawn unmuted nothing outside the job"
     Stop-Process -Id $own.Id, $next.Id -Force -ErrorAction SilentlyContinue
+}
+
+# --- 4e. restarts inside the window in which Windows has not applied the unmute yet ---------------------------------
+# An unmute reaches new sessions of an app only when the audio service commits it, up to ~5 s later. A copy started before
+# that still starts muted. It must not be mistaken for an app the user had muted (that made the mute permanent, up to
+# 0.4.2), and the user's own copy must be unmuted at once, without ever touching a copy that runs under ghostspawn.
+function Kill-Ghost($g, [string]$err) {
+    # Force-stops a run as an agent's stop button does, once its app is muted and its watchdog is up; returns the watchdog.
+    Wait-Log $err 'watchdog pid \d+ started'
+    $l = Select-String -Path $err -Pattern 'watchdog pid (\d+) started' | Select-Object -First 1
+    $wd = if ($l) { Get-Process -Id ([int]$l.Matches[0].Groups[1].Value) -ErrorAction SilentlyContinue }
+    if ($wd) { $null = $wd.Handle }
+    Stop-Process -Id $g.Id -Force
+    $wd
+}
+function Check-Journal([string]$what) {
+    $ok = try { $null = JournalApps; $true } catch { $false }
+    $corrupt = @(Get-ChildItem (Split-Path $journal) -Filter 'audio-journal.corrupt-*' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $script:began })
+    Check ($ok -and $corrupt.Count -eq 0) "${what}: audio-journal.json is intact"
+    Check (@(JournalApps | Where-Object { $_ -match $AppRx }).Count -eq 0) "${what}: no journal entry left for the app"
+}
+function Check-NormalLaunch([string]$what) {
+    $m = Normal-Run-Muted
+    Check ($m.Count -gt 0 -and -not ($m -contains $true)) "${what}: a normal launch afterwards starts unmuted ($($m -join ','))"
+}
+function Check-Unmuted([uint32]$procId, [string]$what) {
+    # The helper unmutes the copy as its session appears; allow it 1.5 s on a loaded machine, and it must stay that way.
+    $null = Wait-Session $procId; $sw = [Diagnostics.Stopwatch]::StartNew(); $m = MuteOf $procId; $first = $m -join ','
+    while ($sw.ElapsedMilliseconds -lt 1500 -and ($m -contains $true)) { Start-Sleep -Milliseconds 25; $m = MuteOf $procId }
+    $ms = $sw.ElapsedMilliseconds; Start-Sleep -Milliseconds 400; $m = MuteOf $procId
+    Check ($m.Count -gt 0 -and -not ($m -contains $true)) "${what} (first seen muted=$first, unmuted after $ms ms, then $($m -join ','))"
+}
+$began = Get-Date
+
+foreach ($cycles in 1, 3) {
+    foreach ($end in 'clean', 'killed') {
+        if (-not (Part "restart-kill-$cycles-$end")) { continue }
+        New-App "rk$cycles$end"; $what = "force-stop x$cycles, restart after 1 s, last run $end"
+        for ($c = 1; $c -le $cycles; $c++) {
+            $err = "$tmp\rk-$cycles-$end-$c.txt"; $g = Start-Ghost @('-v', '-t', '40') $err @('40')
+            $null = Wait-Muted (ChildPid $err); $wd = Kill-Ghost $g $err; Start-Sleep -Seconds 1
+        }
+        $err = "$tmp\rk-$cycles-$end-last.txt"; $g = Start-Ghost @('-v', '-t', $(if ($end -eq 'clean') { '3' } else { '40' })) $err @('40')
+        $m = Wait-Muted (ChildPid $err)
+        Check ($m.Count -gt 0 -and -not ($m -contains $false)) "${what}: the restarted app is muted ($($m -join ','))"
+        if ($end -eq 'clean') { $g.WaitForExit() } else { $wd = Kill-Ghost $g $err; $null = $wd -and $wd.WaitForExit(20000) }
+        Get-Content $err | Where-Object { $_ -match 'originally|committed|no commit|handed' } | ForEach-Object { "  $_" }
+        Check (Select-String -Path $err -Pattern 'muted session of .* originally unmuted' -Quiet) "${what}: the leftover mute is recognised as ghostspawn's own"
+        Check-NormalLaunch $what
+        Check-Journal $what
+    }
+}
+
+if (Part 'restart-clean') {
+    # a. the next run starts 1 s after ghostspawn has exited
+    New-App 'rc-after'; $what = 'clean exit, restart 1 s after ghostspawn exited'
+    foreach ($c in 1, 2) { $g = Start-Ghost @('-v', '-t', '3') "$tmp\rc-a$c.txt"; $null = ChildPid "$tmp\rc-a$c.txt"; $g.WaitForExit(); if ($c -eq 1) { Start-Sleep -Seconds 1 } }
+    Check (Select-String -Path "$tmp\rc-a2.txt" -Pattern 'muted session of .* originally unmuted' -Quiet) "${what}: the app counts as originally unmuted"
+    Check-NormalLaunch $what; Check-Journal $what
+
+    # b. the next run starts 1 s after the app ended, while the first ghostspawn still waits for Windows
+    New-App 'rc-overlap'; $what = 'clean exit, restart 1 s after the app ended'
+    $g1 = Start-Ghost @('-v', '-t', '30') "$tmp\rc-b1.txt" @('2'); $c1 = ChildPid "$tmp\rc-b1.txt"; $null = Wait-Muted $c1; Wait-Process -Id $c1 -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 1
+    Check (-not $g1.HasExited) "${what}: the first ghostspawn is still waiting for Windows to apply the unmute"
+    $g2 = Start-Ghost @('-v', '-t', '8') "$tmp\rc-b2.txt"; $c2 = ChildPid "$tmp\rc-b2.txt"; $null = Wait-Muted $c2
+    $g1.WaitForExit(); Start-Sleep -Milliseconds 300
+    Check (-not ((MuteOf $c2) -contains $false) -and (MuteOf $c2).Count) "${what}: the second run is still muted once the first is done ($((MuteOf $c2) -join ','))"
+    Check (@(JournalApps | Where-Object { $_ -match $AppRx }).Count -eq 1) "${what}: the second run's journal entry survives the first run's cleanup"
+    $g2.WaitForExit()
+    Check (Select-String -Path "$tmp\rc-b2.txt" -Pattern 'muted session of .* originally unmuted' -Quiet) "${what}: the app counts as originally unmuted"
+    Check-NormalLaunch $what; Check-Journal $what
+
+    # c. the user opens a copy of their own in that same moment
+    New-App 'rc-outside'; $what = 'clean exit, own copy opened 1 s after the app ended'
+    $g1 = Start-Ghost @('-v', '-t', '30') "$tmp\rc-c.txt" @('2'); $c1 = ChildPid "$tmp\rc-c.txt"; $null = Wait-Muted $c1; Wait-Process -Id $c1 -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 1; $own = Start-Outside 10
+    Check-Unmuted $own.Id "${what}: it is unmuted"
+    $g1.WaitForExit(); Stop-Process -Id $own.Id -Force -ErrorAction SilentlyContinue
+    Check-NormalLaunch $what; Check-Journal $what
+
+    # d. ghostspawn is force-stopped while it waits, and the next run starts 1 s later
+    New-App 'rc-killed'; $what = 'force-stopped during a clean exit, restart after 1 s'
+    $g1 = Start-Ghost @('-v', '-t', '30') "$tmp\rc-d1.txt" @('2'); $c1 = ChildPid "$tmp\rc-d1.txt"; $null = Wait-Muted $c1; Wait-Process -Id $c1 -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 1200; Stop-Process -Id $g1.Id -Force; Start-Sleep -Seconds 1
+    $g2 = Start-Ghost @('-v', '-t', '3') "$tmp\rc-d2.txt"; $null = ChildPid "$tmp\rc-d2.txt"; $g2.WaitForExit()
+    Check (Select-String -Path "$tmp\rc-d2.txt" -Pattern 'muted session of .* originally unmuted' -Quiet) "${what}: the app counts as originally unmuted"
+    Check-NormalLaunch $what; Check-Journal $what
+}
+
+if (Part 'restart-outside') {
+    # a. only the helper of the killed run is left to unmute the user's copy
+    New-App 'ro-alone'; $what = 'force-stop, own copy after 1 s'
+    $err = "$tmp\ro-a.txt"; $g = Start-Ghost @('-v', '-t', '40') $err @('40'); $null = Wait-Muted (ChildPid $err); $wd = Kill-Ghost $g $err
+    Start-Sleep -Seconds 1; $own = Start-Outside 14
+    Check-Unmuted $own.Id "${what}: the helper unmutes it"
+    $null = $wd.WaitForExit(20000)
+    Check ($wd.HasExited) "${what}: the helper has exited"
+    Check (-not ((MuteOf $own.Id) -contains $true)) "${what}: it is still unmuted after the helper has gone ($((MuteOf $own.Id) -join ','))"
+    Stop-Process -Id $own.Id -Force -ErrorAction SilentlyContinue
+    Check-NormalLaunch $what; Check-Journal $what
+
+    # b. at the same moment the app is restarted through ghostspawn: that copy must stay muted all the time
+    New-App 'ro-both'; $what = 'force-stop, own copy and new ghostspawn run after 1 s'
+    $err = "$tmp\ro-b1.txt"; $g = Start-Ghost @('-v', '-t', '40') $err @('40'); $null = Wait-Muted (ChildPid $err); $wd = Kill-Ghost $g $err
+    Start-Sleep -Seconds 1
+    $own = Start-Outside 25; $g2 = Start-Ghost @('-v', '-t', '10') "$tmp\ro-b2.txt" @('40'); $hidden = ChildPid "$tmp\ro-b2.txt"
+    $null = Wait-Muted $hidden; $leaks = 0; $samples = 0; $entryLost = 0; $ownMutedLate = 0; $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt 7000) {   # past Windows' commit and the first helper's whole life
+        $l = Sessions; $h = @($l | Where-Object { $_.Pid -eq $hidden }); if ($h.Count) { $samples++; if (@($h | Where-Object { -not $_.Muted }).Count) { $leaks++ } }
+        if ($sw.ElapsedMilliseconds -gt 1500 -and @($l | Where-Object { $_.Pid -eq $own.Id -and $_.Muted }).Count) { $ownMutedLate++ }
+        if (@(JournalApps | Where-Object { $_ -match $AppRx }).Count -eq 0) { $entryLost++ }
+        Start-Sleep -Milliseconds 40
+    }
+    Check ($samples -gt 20 -and $leaks -eq 0) "${what}: the new run stays muted ($leaks of $samples samples unmuted)"
+    Check ($ownMutedLate -eq 0 -and (MuteOf $own.Id).Count) "${what}: the own copy is unmuted ($ownMutedLate samples muted after 1.5 s)"
+    Check ($entryLost -eq 0) "${what}: the new run's journal entry is never deleted by the old helper"
+    Check ($wd.HasExited) "${what}: the old helper has exited"
+    $g2.WaitForExit()
+    Check (-not ((MuteOf $own.Id) -contains $true)) "${what}: the own copy is still unmuted after both runs ($((MuteOf $own.Id) -join ','))"
+    Stop-Process -Id $own.Id -Force -ErrorAction SilentlyContinue
+    Check-NormalLaunch $what; Check-Journal $what
+
+    # c. the helper unmutes a copy once: a mute the user sets right after that is theirs
+    New-App 'ro-user'; $what = 'force-stop, own copy muted by the user'
+    $err = "$tmp\ro-c.txt"; $g = Start-Ghost @('-v', '-t', '40') $err @('40'); $null = Wait-Muted (ChildPid $err); $wd = Kill-Ghost $g $err
+    Start-Sleep -Seconds 1; $own = Start-Outside 20; Check-Unmuted $own.Id "${what}: the helper unmutes it first"
+    $null = [GhostSpawnTests.AudioSessions]::SetMute([uint32]$own.Id, $true); $null = $wd.WaitForExit(20000); Start-Sleep -Milliseconds 500
+    Check ((MuteOf $own.Id) -contains $true) "${what}: the user's own mute is left alone ($((MuteOf $own.Id) -join ','))"
+    Check-Journal $what   # nothing left behind that would make a later run undo the user's mute
+    Stop-Process -Id $own.Id -Force -ErrorAction SilentlyContinue
 }
 
 # --- 5. MessageBox sound routing (optional, audible) --------------------------------------------------

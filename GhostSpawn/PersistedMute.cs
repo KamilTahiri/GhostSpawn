@@ -15,21 +15,18 @@ namespace GhostSpawn;
 /// see AudioMuter.AppKey); its <c>{219ED5A0-9CBF-4F3A-B927-37C9E5C5F14F}</c> subkey holds serialized PROPVARIANTs:
 /// value <c>5</c> is the mute, a VT_BOOL (bytes 0-1 = 0x000B, bytes 8-9 = VARIANT_BOOL, 0xFFFF = muted).
 ///
-/// Measured on Windows 11 builds up to early December 2026:
-///  * a new session reads this value when it is created, so clearing it is enough to make the next normal start of
-///    the app unmuted, even when no session of the app exists any more (a tree-kill took every process at once);
-///  * the audio service writes a changed mute ~5 s later, or at once when the session's process dies;
-///  * once written, clearing it while the muted session keeps running changes neither that session nor the
-///    registry later on, not even when the process is killed.
-/// That is why ghostspawn keeps the persisted value of the apps it mutes at "unmuted" while it runs (see
-/// AudioMuter's guard), and its restore and its watchdog clear it again after the processes are gone.
-///
-/// Measured on Windows 11 on 2026-12-12 (a later build): value <c>5</c> is never written with a mute any more. The key is
-/// still rewritten ~5 s after a change, with value <c>5</c> unchanged. The mute a new session starts with is held in
-/// the audio service's memory instead, and nothing outside the service can change it there. A session updates it at once
-/// when the session ends (process death, or release of the last reference to an expired session), otherwise ~5 s after a
-/// change. So on this build only a session of the app itself can undo it (see AudioMuter.ReleaseSessions), and clearing
-/// this store is a harmless no-op. Both are kept, so ghostspawn works on either kind of build.
+/// Measured on Windows 11 26200 (2026-12-24, 60 trials without ghostspawn):
+///  * a new session of the app starts with the value stored here at that moment, nothing else;
+///  * the audio service writes a changed mute ~5 s after the change, and at once when the session's process dies muted;
+///  * an unmute of a session whose process is gone is therefore in effect once the service has written it, ~5 s later
+///    (rarely sooner). A copy of the app started before that write starts muted, one started after it does not;
+///  * clearing the value here works at once, but only in the user's real registry. Inside an app container (an agent that
+///    runs in the Claude desktop app) the write lands in the package's private copy: Windows never sees it, and from then on
+///    it hides the value the service writes. The time of the service's writes stays visible there.
+/// That is why ghostspawn keeps the value of the apps it mutes at "unmuted" while it runs (outside a container this makes even
+/// a kill of every process harmless), and why it never takes its own write for proof that an unmute is in effect: it
+/// waits for the audio service's (see <see cref="Observe"/>). (An earlier note here said that newer builds keep the mute in the audio
+/// service's memory. That was the container's private registry at work.)
 /// </summary>
 internal static partial class PersistedMute
 {
@@ -73,7 +70,11 @@ internal static partial class PersistedMute
                     v[8] = 0;
                     v[9] = 0;
                     props.SetValue(MuteValue, v, RegistryValueKind.Binary);
-                    NoteOwnWrite(props);
+                    if (LastWrite(props) is { } ft)
+                    {
+                        s_ownWrites[name] = ft;
+                        s_lastOwnWrite = Math.Max(s_lastOwnWrite, ft);
+                    }
                     cleared++;
                     log?.Invoke($"audio: cleared the mute Windows persisted for {ShortApp(app)} (PropertyStore\\{name})");
                 }
@@ -92,98 +93,59 @@ internal static partial class PersistedMute
         return new(cleared, failed);
     }
 
-    /// <summary>
-    /// <see cref="Unmute"/>, then keeps watching the store for <paramref name="settleMs"/> and clears again whenever it
-    /// changes: the audio service may still write a session's final (muted) state just after its process died.
-    /// </summary>
-    public static Result UnmuteAndSettle(IReadOnlyCollection<string> appKeys, int settleMs, Action<string>? log)
-    {
-        if (appKeys.Count == 0) return new(0, new HashSet<string>());
-        using var watcher = Watcher.TryCreate();
-        var result = Unmute(appKeys, log);
-        if (watcher is null) return result;
-        int cleared = result.Cleared;
-        var sw = Stopwatch.StartNew();
-        long left;
-        while ((left = settleMs - sw.ElapsedMilliseconds) > 0 && watcher.Changed.WaitOne((int)left))
-        {
-            watcher.Arm();
-            result = Unmute(appKeys, log);
-            cleared += result.Cleared;
-        }
-        return result with { Cleared = cleared };
-    }
+    /// <param name="ServiceWrite">When the audio service last wrote the app's state (UTC FILETIME), 0 if never. Writes of this
+    /// process do not count.</param>
+    /// <param name="Muted">An entry of the app says muted. Reliable; the opposite is not, inside an app container.</param>
+    public readonly record struct State(long ServiceWrite, bool Muted);
 
-    /// <summary>
-    /// Waits until the audio service has committed the state of <paramref name="appKeys"/>, i.e. rewritten the app's
-    /// store entry after <paramref name="sinceUtc"/>, or until <paramref name="timeoutMs"/> passed. Returns true on a commit.
-    ///
-    /// On builds that keep the per-app mute in the audio service's memory (see the class summary), SetMute on a session
-    /// whose process already died reaches new sessions of the app only at the service's next commit, ~5 s after the
-    /// change; that commit rewrites the entry. Waiting for it, instead of a fixed delay, tells a watchdog when its
-    /// unmute is in effect for the next start of the app.
-    /// </summary>
-    public static bool WaitForCommit(IReadOnlyCollection<string> appKeys, DateTime sinceUtc, int timeoutMs, Action<string>? log)
+    /// <summary>The persisted state of <paramref name="appKey"/> as it is right now, over all of its playback devices.</summary>
+    public static State Observe(string appKey)
     {
-        if (appKeys.Count == 0) return true;
-        using var watcher = Watcher.TryCreate();
-        // Only the service's writes count: clearing a persisted mute (Unmute) rewrites the same key. Measured with an
-        // app Windows had never seen: the service stores its first mute in value 5, ghostspawn clears it, and taking that
-        // write for the commit let ghostspawn exit before the unmute was in effect (the next copy started muted).
-        long since = Math.Max(sinceUtc.ToFileTimeUtc(), Interlocked.Read(ref _lastOwnWrite) + 1);
-        var sw = Stopwatch.StartNew();
-        while (true)
-        {
-            if (LastWrite(appKeys) >= since)
-            {
-                log?.Invoke($"audio: the audio service committed the restored state after {sw.ElapsedMilliseconds} ms");
-                return true;
-            }
-            long left = timeoutMs - sw.ElapsedMilliseconds;
-            if (left <= 0) break;
-            // Without a watcher (store missing or not watchable) poll; with one, wake on every change under the store.
-            if (watcher is null) Thread.Sleep((int)Math.Min(left, 100));
-            else if (watcher.Changed.WaitOne((int)Math.Min(left, 1000))) watcher.Arm();
-        }
-        log?.Invoke($"audio: no commit by the audio service within {timeoutMs} ms");
-        return false;
-    }
-
-    private static long _lastOwnWrite;
-
-    /// <summary>Remembers the last-write time <paramref name="props"/> got from our own write, so WaitForCommit skips it.</summary>
-    private static void NoteOwnWrite(RegistryKey props)
-    {
-        if (RegQueryInfoKeyW(props.Handle, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, out long ft) != 0) return;
-        long seen;
-        while ((seen = Interlocked.Read(ref _lastOwnWrite)) < ft && Interlocked.CompareExchange(ref _lastOwnWrite, ft, seen) != seen) { }
-    }
-
-    /// <summary>Latest last-write time (UTC FILETIME) of the property sets of <paramref name="appKeys"/>' store entries; 0 if none.</summary>
-    private static long LastWrite(IReadOnlyCollection<string> appKeys)
-    {
-        var wanted = new HashSet<string>(appKeys, StringComparer.OrdinalIgnoreCase);
         long latest = 0;
+        bool muted = false;
         try
         {
             using var store = Registry.CurrentUser.OpenSubKey(StorePath);
-            if (store is null) return 0;
+            if (store is null) return default;
             foreach (string name in store.GetSubKeyNames())
             {
                 try
                 {
                     using var entry = store.OpenSubKey(name);
-                    if (AppOf(entry?.GetValue(null) as string) is not { } app || !wanted.Contains(app)) continue;
+                    if (!string.Equals(AppOf(entry?.GetValue(null) as string), appKey, StringComparison.OrdinalIgnoreCase)) continue;
                     using var props = store.OpenSubKey($@"{name}\{PropertySet}");
-                    if (props is not null && RegQueryInfoKeyW(props.Handle, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, out long ft) == 0)
-                        latest = Math.Max(latest, ft);
+                    if (props is null) continue;
+                    muted |= props.GetValue(MuteValue) is byte[] { Length: >= 10 } v && BitConverter.ToUInt16(v, 0) == VT_BOOL && BitConverter.ToInt16(v, 8) != 0;
+                    if (LastWrite(props) is { } ft && !(s_ownWrites.TryGetValue(name, out long own) && own == ft)) latest = Math.Max(latest, ft);
                 }
-                catch (Exception ex) when (IsRegistryError(ex)) { }
+                catch (Exception ex) when (IsRegistryError(ex)) { } // deleted while listing
             }
         }
         catch (Exception ex) when (IsRegistryError(ex)) { }
-        return latest;
+        return new(latest, muted);
     }
+
+    /// <summary>Entry name -> the last-write time it got from this process (see <see cref="Unmute"/>).</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> s_ownWrites = new();
+
+    private static long s_lastOwnWrite;
+
+    /// <summary>Now, but later than every write of this process: another process (a watchdog) that looks for writes from this
+    /// time on then never takes one of ours for the audio service's.</summary>
+    public static long NowAfterOwnWrites() => Math.Max(Now(), s_lastOwnWrite + 1);
+
+    /// <summary>The clock the registry stamps its keys with (coarser than DateTime.UtcNow, which can be ahead of it).</summary>
+    public static long Now()
+    {
+        GetSystemTimeAsFileTime(out long ft);
+        return ft;
+    }
+
+    [LibraryImport("kernel32.dll")]
+    private static partial void GetSystemTimeAsFileTime(out long ft);
+
+    private static long? LastWrite(RegistryKey key) =>
+        RegQueryInfoKeyW(key.Handle, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, out long ft) == 0 ? ft : null;
 
     [LibraryImport("advapi32.dll")]
     private static partial int RegQueryInfoKeyW(SafeRegistryHandle hKey, nint lpClass, nint lpcchClass, nint lpReserved, nint lpcSubKeys,

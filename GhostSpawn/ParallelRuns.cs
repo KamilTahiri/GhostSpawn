@@ -22,6 +22,9 @@ namespace GhostSpawn;
 /// </summary>
 internal static class ParallelRuns
 {
+    /// <summary>This process as a run: see <see cref="RunId"/>.</summary>
+    public static RunId Own => new(Environment.ProcessId, OwnStartTicks);
+
     private static readonly string Folder = Path.Combine(JournalStore.Folder, "runs");
 
     /// <summary>A run that is active right now, as the tray icon lists it.</summary>
@@ -57,7 +60,7 @@ internal static class ParallelRuns
         try
         {
             Directory.CreateDirectory(Folder);
-            LiveOthers(); // prune entries of killed runs that nobody has come across yet
+            OtherRuns(); // prune entries of killed runs that nobody has come across yet
             WriteAtomic(info, InfoText(audio)); // first: whoever sees the .job can read the .info
             WriteAtomic(path, jobName);
         }
@@ -98,7 +101,11 @@ internal static class ParallelRuns
         var runs = new List<RunInfo>();
         foreach (var (file, owner, start) in Entries())
         {
-            if (StartTicks(owner) is not { } now || (start != 0 && now != start)) { DeleteEntry(file); continue; }
+            if (StartTicks(owner) is not { } now || (start != 0 && now != start))
+            {
+                if (!JobStillRuns(file)) DeleteEntry(file);
+                continue;
+            }
             string[] lines;
             try { lines = File.ReadAllLines(Path.ChangeExtension(file, ".info")); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { lines = []; } // ghostspawn 0.3.x
@@ -117,38 +124,61 @@ internal static class ParallelRuns
         File.Move(tmp, path, overwrite: true);
     }
 
-    /// <summary>The watchdog of a run that was killed withdraws that run's entry.</summary>
+    /// <summary>The watchdog of a run that was killed withdraws that run's entry, unless processes of it are still left.</summary>
     public static void Withdraw(int ownerPid)
     {
         foreach (var (file, owner, _) in Entries())
-            if (owner == ownerPid) DeleteEntry(file);
+            if (owner == ownerPid && !JobStillRuns(file)) DeleteEntry(file);
     }
 
-    /// <summary>True if <paramref name="pid"/> is a process of another, still running ghostspawn run.</summary>
-    public static bool IsInOtherRun(uint pid)
+    /// <summary>
+    /// True if <paramref name="pid"/> is a process of another ghostspawn run, false if of none, null if a run's entry could
+    /// not be read just now: the caller must then not take the process for the user's own (and ask again later).
+    /// </summary>
+    public static bool? IsInOtherRun(uint pid)
     {
-        foreach (string file in LiveOthers())
+        bool unsure = false;
+        foreach (string file in OtherRuns())
         {
-            string jobName;
-            try { jobName = File.ReadAllText(file).Trim(); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
+            if (JobNameOf(file) is not { } jobName) { unsure |= File.Exists(file); continue; }
             using var job = JobObject.Open(jobName);
-            if (job is null) continue;
+            if (job is null) continue; // that run is over
             try { if (job.ProcessIds.Contains(pid)) return true; }
-            catch (System.ComponentModel.Win32Exception) { }
+            catch (System.ComponentModel.Win32Exception) { unsure = true; }
         }
-        return false;
+        return unsure ? null : false;
     }
 
-    /// <summary>Entry files of other runs that still run; files of runs that are gone are deleted on the way.</summary>
-    private static List<string> LiveOthers()
+    private static string? JobNameOf(string file)
+    {
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            if (attempt > 0) Thread.Sleep(5);
+            try { return File.ReadAllText(file).Trim(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { if (!File.Exists(file)) return null; }
+        }
+        return null;
+    }
+
+    /// <summary>True while processes of the entry's job are left. After a force-stop of a run its watchdog still has to end
+    /// them: until then they are hidden processes of ghostspawn, not the user's, although their ghostspawn is gone.</summary>
+    private static bool JobStillRuns(string file)
+    {
+        if (JobNameOf(file) is not { } jobName) return false;
+        using var job = JobObject.Open(jobName);
+        try { return job is not null && job.ActiveProcesses > 0; }
+        catch (System.ComponentModel.Win32Exception) { return true; }
+    }
+
+    /// <summary>Entry files of other runs that still have processes; files of runs that are over are deleted on the way.</summary>
+    private static List<string> OtherRuns()
     {
         var live = new List<string>();
         foreach (var (file, owner, start) in Entries())
         {
             if (owner == Environment.ProcessId) continue;
-            if (StartTicks(owner) is { } now && (start == 0 || now == start)) live.Add(file);
-            else DeleteEntry(file); // that run is gone: its job died with it, or its watchdog ends it
+            if ((StartTicks(owner) is { } now && (start == 0 || now == start)) || JobStillRuns(file)) live.Add(file);
+            else DeleteEntry(file);
         }
         return live;
     }
@@ -204,3 +234,6 @@ internal static class ParallelRuns
         }
     }
 }
+
+/// <summary>One ghostspawn run: its process id and start time (UTC ticks), so a reused pid is never mistaken for it.</summary>
+internal readonly record struct RunId(int Pid, long Start);

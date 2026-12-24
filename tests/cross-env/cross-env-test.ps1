@@ -17,6 +17,16 @@ $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
 $work = Join-Path $root ".probe-$id"   # inside the project folder: never virtualized
 New-Item -ItemType Directory -Force $work | Out-Null
 $failed = 0
+# The apps ghostspawn still has to unmute, as text. Not the raw file: its "released" list names apps that are done.
+# Another run may be replacing the file at this moment: try again.
+function JournalApps {
+    for ($i = 0; $i -lt 20; $i++) {
+        if (-not (Test-Path $journal)) { return '<none>' }
+        try { $j = Get-Content $journal -Raw -ErrorAction Stop | ConvertFrom-Json; return (@($j.apps) + @($j.entries | ForEach-Object { $_.app }) | Where-Object { $_ }) -join ' ' }
+        catch { Start-Sleep -Milliseconds 25 }
+    }
+    '<unreadable>'
+}
 function Check($ok, $text) { if ($ok) { "PASS $text" } else { "FAIL $text"; $script:failed++ } }
 # powershell.exe takes 2-4 s (more under load) to open its audio session: wait for it, never a fixed sleep.
 function Normal-Run-Muted {
@@ -31,7 +41,7 @@ function Normal-Run-Muted {
 # Waits until ghostspawn has muted the app and journaled it, so a kill leaves the leftover this test is about.
 function Wait-Journaled {
     for ($i = 0; $i -lt 150; $i++) {
-        if ((Test-Path $journal) -and (Get-Content $journal -Raw -ErrorAction SilentlyContinue) -match 'powershell\.exe') { return }
+        if ((JournalApps) -match 'powershell\.exe') { return }
         Start-Sleep -Milliseconds 100
     }
 }
@@ -48,7 +58,7 @@ $sandboxed = @(Get-ChildItem "$env:LOCALAPPDATA\Packages\*\LocalCache\Local\Ghos
 $g = Start-Process $Exe -ArgumentList @('-t', '20', '--', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$fixture`"", '-Seconds', '20') -WindowStyle Hidden -PassThru
 Wait-Journaled
 Stop-Process -Id $g.Id -Force; Start-Sleep -Milliseconds 500
-Check ((Test-Path $journal) -and (Get-Content $journal -Raw) -match 'powershell\.exe') "inside kill: journal entry written to $journal"
+Check ((JournalApps) -match 'powershell\.exe') "inside kill: journal entry written to $journal"
 
 # 2. outside: started by explorer through a shortcut (minimized, does not take focus)
 $out = Join-Path $work 'outside-results.txt'
@@ -82,12 +92,12 @@ else {
 }
 
 # 3. inside: sees the outside entry and repairs it
-Check ((Test-Path $journal) -and (Get-Content $journal -Raw) -match 'powershell\.exe') 'inside sees the journal entry written by the outside kill'
+Check ((JournalApps) -match 'powershell\.exe') 'inside sees the journal entry written by the outside kill'
 # -t 10: powershell.exe needs 2-4 s (more under load) to open its audio session; a shorter run can end before it.
 $log = & $Exe -v -t 10 -- powershell -NoProfile -ExecutionPolicy Bypass -File $fixture -Seconds 12 2>&1 | ForEach-Object { "$_" }
 $log | Where-Object { $_ -match 'audio: muted' } | ForEach-Object { "  inside: $_" }
 Check (@($log | Where-Object { $_ -match 'originally unmuted' }).Count -gt 0) 'inside run treated powershell.exe as originally unmuted (journal honoured)'
-Check (-not ((Test-Path $journal) -and (Get-Content $journal -Raw) -match 'powershell\.exe')) 'inside repair removed the powershell.exe journal entry'
+Check (-not ((JournalApps) -match 'powershell\.exe')) 'inside repair removed the powershell.exe journal entry'
 $m = Normal-Run-Muted
 Check ($m.Count -gt 0 -and -not ($m -contains $true)) "afterwards a normal powershell.exe is not muted ($($m -join ','))"
 

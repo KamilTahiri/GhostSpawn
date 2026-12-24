@@ -56,7 +56,9 @@ never mix with another run's. The shared journals (`audio-journal.json`, `wpf-re
 changed under a named mutex (an abandoned one is taken over; a run never writes without it), written to a temp file,
 flushed and renamed into place, and a journal that does not parse is moved aside instead of blocking later runs.
 Each entry names the ghostspawn that owns it (PID plus start time, so a reused PID is never mistaken for it), so a
-run or watchdog only undoes its own changes. The same folder (`runs\`) is what the [tray icon](USAGE.md#tray-icon)
+run or watchdog only undoes its own changes. Audio entries also carry a generation: the newest run that muted an app, or
+one that still runs, is the one that unmutes it, and an older run or its watchdog steps back
+(see [Until the unmute is in effect](#until-the-unmute-is-in-effect)). The same folder (`runs\`) is what the [tray icon](USAGE.md#tray-icon)
 lists: next to each run's `.job` file, a `.info` file names its program, and the run waits on a named event
 (`Local\GhostSpawn.Stop.<pid>.<start>`) that the icon's *Stop* sets.
 
@@ -84,42 +86,50 @@ because they must live in different places:
 The audio watchdog holds the job's audio sessions (a session
 disappears with its process unless someone holds it) and waits on ghostspawn's process handle, using no CPU. When
 ghostspawn exits normally, it unmutes the sessions and then makes the watchdog let go of them, so that ghostspawn itself holds
-the sessions last; the watchdog leaves once ghostspawn has exited. When ghostspawn was killed, the watchdog ends the job if it still runs (the app dies muted, so
-nothing is heard), waits until the processes are gone, unmutes their sessions (see below), clears any persisted mute
-in Windows' `Audio\PolicyConfig\PropertyStore` registry key, cleans the journal and exits. The watchdogs log to `%USERPROFILE%\.ghostspawn\watchdog.log`;
+the sessions last; the watchdog leaves once ghostspawn has exited. When ghostspawn was killed, the watchdog ends the job if it
+still runs (the app dies muted, so nothing is heard), waits until the processes are gone, unmutes their sessions, stays until
+that is in effect, takes the app out of the journal and exits. That normally takes ~5 s, and never more than about 35 s. The
+watchdogs log to `%USERPROFILE%\.ghostspawn\watchdog.log`;
 `GHOSTSPAWN_NO_WATCHDOG=1` turns them off. If there is no watchdog, the next ghostspawn run repairs the leftovers.
 
 ### Where Windows keeps an app's mute
 
-A new audio session of an app starts with the mute Windows remembers for that executable, and that decides what a
-tree-kill leaves behind. Measured on Windows 11:
+A new audio session of an app starts with the mute Windows remembers for that executable: value `5` of the app's entry in
+the `HKCU\...\Audio\PolicyConfig\PropertyStore` registry key, as it is at that moment. Measured on Windows 11 build 26200
+(December 2026):
 
-- *Older builds* keep it in the `PropertyStore` registry key (value `5` of the app's entry), written ~5 s after a
-  change. ghostspawn keeps that value at "unmuted" while it runs, so even a kill of the whole tree (watchdog included)
-  leaves the app unmuted.
-- *Windows 11 build 26200 (measured December 2026)* keeps it in the audio service's memory instead, and nothing
-  outside the service can change the remembered state. Value `5` is written with a mute only when the service first
-  creates the app's entry (an exe it has never seen); ghostspawn clears it, and does not take its own write for the
-  service's commit described next. A process that dies with its session muted
-  is remembered as muted at once. An unmute of the expired session is kept only once the service has expired it, and
-  reaches new sessions only at the service's next commit, which rewrites the app's `PropertyStore` entry. Releasing
-  every reference to the session does not apply it reliably: with ghostspawn holding the last reference and releasing
-  it right after the unmute (its watchdog let go first), 7 of 15 copies started right after ghostspawn still came up
-  muted. So ghostspawn and the watchdog wait until the killed processes are gone and their sessions expired, unmute
-  them, and wait for that commit before they exit: once ghostspawn (normal exit) or the watchdog (after a kill) has
-  exited, a new copy of the app starts unmuted.
-- **Exit wait:** on such a build, a run whose app opened an audio session takes **up to ~6 s longer to exit** while
-  ghostspawn waits for that commit (often only milliseconds, when a commit was already due; the wait is capped at 8 s).
-  Runs whose app never played audio (most GUI and WebView2 apps) exit without it. `-a` (no muting) skips it too.
-- **Rapid restarts of one exe:** the service applies these changes asynchronously, ~5 s after each one, per
-  executable path. When the same exe is muted, killed and restarted many times within seconds, a commit still due
-  from an earlier run can land after a later one has started. `audio-test.ps1` therefore runs each section with its
-  own copy of a small test app (`<section>_<guid>.exe`); measured that way, 10 of 10 suites passed every check, the
-  post-kill checks included (with one shared `powershell.exe`, about 1 in 5 suites had failed).
-- On those builds, a kill that also takes the watchdog (only possible where it had to stay in one of the caller's jobs, see above)
-  leaves no process that could unmute the app: a copy started right after it starts muted, until the next ghostspawn run of that app
-  (which repairs it from the journal) or until you unmute it in the Volume mixer. This is a limit of Windows, not a
-  race; `audio-test.ps1` reports that copy as `INFO` and asserts the repair.
+- The audio service writes a changed mute there ~5 s after the change, and at once when a process dies with its session
+  muted. An unmute of a dead process's session therefore takes effect ~5 s later (now and then within milliseconds).
+- ghostspawn also sets the value to "unmuted" itself, while it runs and before it restores. In a normal shell that takes
+  effect at once, so even a kill of the whole tree (watchdog included) leaves the app unmuted.
+- Inside a packaged app (an agent in the Claude desktop app) that write ends up in the package's private copy of `HKCU`.
+  Windows never sees it, and it hides the value the audio service writes; only the time of that write stays visible.
+  There, a kill that also takes the watchdog (only possible where it had to stay in one of the caller's jobs, see above)
+  leaves the app muted until the next ghostspawn run of that app repairs it from the journal, or until you unmute it in the
+  Volume mixer. `audio-test.ps1` reports a copy started before that repair as `INFO` and asserts the repair.
+
+### Until the unmute is in effect
+
+A copy of the app that starts in those ~5 s still starts muted. So neither ghostspawn (normal exit) nor the watchdog
+(after a kill) is done before the unmute is in effect. Once it has exited, a new copy of the app starts unmuted.
+
+- **Proof, not a fixed wait.** They wait for the audio service's own write to the app's entry after the unmute. The
+  registry's last-write time shows it even where the value is hidden, and ghostspawn's own writes are told apart by their
+  time. In 60 trials without ghostspawn, every copy started before that write was muted and every one after it was not. A
+  write in the first second could still be the record of the process's death, so it only counts after the full window
+  (6.5 s). If no write shows up at all, the wait ends after 8 s (watchdog: 12 s).
+- **The app stays in the journal until then.** A run that starts the app meanwhile finds it muted, sees that the mute is
+  ghostspawn's and not yours, and adds its own, newer entry. The older run or watchdog notices at its next look (every
+  250 ms), removes only its own entry and stops. The entry changes hands in one step under the journal's mutex. For
+  another 5 s after an app has left the journal, a mute found on it still counts as ghostspawn's.
+- **Your own copies are unmuted at once.** Whoever is waiting keeps watching for new sessions and unmutes one of the app
+  that starts muted, once, unless its process belongs to a ghostspawn job. A mute you set after that is yours: it stays.
+- **Exit wait:** a run whose app opened an audio session therefore takes ~5 s longer to exit. Runs whose app never played
+  audio (most GUI and WebView2 apps) exit without it, and so do `-a` runs, runs you unmuted from the tray icon a while
+  ago, and runs whose app another run still mutes.
+
+`audio-test.ps1` runs each section with its own copy of a small test app (`<section>_<guid>.exe`), because Windows
+remembers the mute per executable path.
 
 ## Source layout
 

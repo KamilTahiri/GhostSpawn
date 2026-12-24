@@ -50,16 +50,27 @@ internal sealed partial class AudioMuter
     private const int LateCallbackPolls = 4;   // the skipped session shows up in the next enumeration or shortly after
     private const int DeviceRefreshPolls = 4; // look for new playback endpoints every ~2 s
     private const int TrackPollMs = 5000;     // track-only (watchdog): notifications do the work, a slow poll for new devices
-    private const int RegistrySettleMs = 250; // after the restore: watch Windows' persisted state for a late write of a dying session
-    private const int CommitTimeoutMs = 8000; // the audio service commits ~5 s after a change; never wait longer than this
+    private const int GuardPollMs = 250;      // while an unmute is not in effect yet: safety net behind the notifications
+    private const int JustOpenedMs = 2000;    // watchdog: a muted copy this young was not muted by the user (see StartGuarding)
+    private const int CommitTimeoutMs = 8000; // the audio service commits an unmute ~5 s after it; longest wait for that
+    private const int WatchdogCommitTimeoutMs = 12000; // nobody waits for the watchdog, so it can be more patient
 
-    private readonly JobObject _job;
-    private readonly Action<string>? _log;
+    private readonly JobObject? _job;
+    private volatile Action<string>? _log;
     private readonly bool _trackOnly;
     private readonly Action? _onJournaled;
     private int _journaled;
-    private ISet<string>? _restoreOnly;
-    private readonly HashSet<string> _restoredApps = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _claimed = new(StringComparer.OrdinalIgnoreCase);          // apps with a journal entry of this run
+    private readonly Dictionary<string, long> _unmutedAt = new(StringComparer.OrdinalIgnoreCase); // apps unmuted while they run
+    // Watchdog, once its ghostspawn was killed: that run and its apps (with the time they were unmuted, 0 if not yet).
+    private RunId _restoreRun;
+    private volatile IReadOnlyDictionary<string, long>? _restoreApps;
+    private bool _guarding;       // under _gate: the run is over; every muted copy that shows up now inherited the mute
+    private volatile bool _closed; // no callback may touch a session any more
+    private int _letGo;           // 1: a pending LetGo
+    private readonly ManualResetEventSlim _letGoDone = new(false);
+    private readonly HashSet<uint> _undecided = new();                                          // new pids whose run could not be told yet
+    private readonly HashSet<string> _userMutedApps = new(StringComparer.OrdinalIgnoreCase);    // muted by the user while we were guarding
     private readonly ManualResetEvent _stop = new(false);
     private readonly object _gate = new();
     private readonly Dictionary<string, Muted> _muted = new();         // by session instance id
@@ -93,14 +104,16 @@ internal sealed partial class AudioMuter
         public string AppKey { get; } = appKey;
         public bool Muted { get; set; }
         public int SeenRound { get; set; }
+        public long FirstSeenMs { get; init; }
     }
 
+    /// <param name="job">Null only in watchdog mode, when the job was already gone.</param>
     /// <param name="trackOnly">Watchdog mode: only hold references to the job's sessions (no muting, no journal),
-    /// so they can still be restored after the processes are gone.</param>
+    /// so they can still be restored after the processes are gone (see <see cref="Guard"/>).</param>
     /// <param name="onJournaled">Called once, on a pool thread, after the first journal entry was written.</param>
     /// <param name="startMuted">Normal mode: false for --allow-audio. The job's sessions are then tracked but left as they
     /// are, until <see cref="RequestMuting"/> (the tray icon's toggle) turns muting on.</param>
-    public AudioMuter(JobObject job, Action<string>? log, bool trackOnly = false, Action? onJournaled = null, bool startMuted = true)
+    public AudioMuter(JobObject? job, Action<string>? log, bool trackOnly = false, Action? onJournaled = null, bool startMuted = true)
     {
         _job = job;
         _log = log;
@@ -150,22 +163,41 @@ internal sealed partial class AudioMuter
     }
 
     /// <summary>
-    /// Unregisters the notifications and restores every session's original mute state. Call after the job is drained.
-    /// In track-only mode only the sessions of <paramref name="onlyApps"/> are unmuted, and the journal is left to
-    /// the caller. Returns the app keys that were restored.
+    /// Restores every session's original mute state, stays until that is in effect for new copies of the apps too (see
+    /// <see cref="Settle"/>) and unregisters the notifications. Call after the job is drained. In watchdog mode only the
+    /// apps given to <see cref="Guard"/> are restored; without that call the sessions are just let go of.
     /// </summary>
-    public IReadOnlySet<string> RestoreAndStop(ISet<string>? onlyApps = null)
+    public void RestoreAndStop()
     {
-        if (_thread is null) return _restoredApps;
-        _restoreOnly = onlyApps;
+        if (_thread is null) return;
         _stopping = true;
         _stop.Set();
-        // Bounded by the waits inside Restore: processes gone, sessions expired, the registry settle and the commit.
-        int limitMs = ExitWaitMs + ExpiryWaitMs + RegistrySettleMs + CommitTimeoutMs + 2000;
+        // Bounded by the waits inside Restore: processes gone, sessions expired and the commit (extended once at most).
+        int limitMs = ExitWaitMs + ExpiryWaitMs + 2 * (_trackOnly ? WatchdogCommitTimeoutMs : CommitTimeoutMs) + 3000;
         if (!_thread.Join(limitMs))
             Console.Error.WriteLine($"ghostspawn: audio: restore did not finish within {limitMs / 1000} s");
         _thread = null;
-        return _restoredApps;
+    }
+
+    /// <summary>Watchdog mode: lets go of the job's sessions (ghostspawn has unmuted them) but keeps watching for new ones,
+    /// in case ghostspawn is killed before it has finished.</summary>
+    public void LetGo()
+    {
+        Volatile.Write(ref _letGo, 1);
+        _wake.Set();
+        _letGoDone.Wait(3000);
+    }
+
+    /// <summary>
+    /// Watchdog mode, as soon as ghostspawn was killed: from now on the user's own copies of <paramref name="apps"/> that
+    /// start with the inherited mute are unmuted here, since ghostspawn no longer does. Returns at once.
+    /// </summary>
+    public void Guard(RunId run, IReadOnlyDictionary<string, long> apps, Action<string> log)
+    {
+        _log = log;
+        _restoreRun = run;
+        _restoreApps = apps;
+        _wake.Set();
     }
 
     private void Run()
@@ -192,6 +224,8 @@ internal sealed partial class AudioMuter
                 {
                     int want = Interlocked.Exchange(ref _wantMuting, -1);
                     if (want >= 0) ApplyMuting(want == 1);
+                    if (Interlocked.Exchange(ref _letGo, 0) == 1) DropSessions();
+                    if (_restoreApps is not null) StartGuarding();
                     // A device notification or a toggle (woken) looks at the endpoints right away: a session on a device
                     // that just appeared or became the default must not wait for the next periodic refresh.
                     bool refresh = _trackOnly || woken || polls++ % DeviceRefreshPolls == 0;
@@ -218,14 +252,19 @@ internal sealed partial class AudioMuter
                 {
                     _log?.Invoke($"audio: poll failed: {ex.Message}");
                 }
-                int woke = WaitHandle.WaitAny(wake, _trackOnly ? TrackPollMs : SafetyPollMs);
+                int woke = WaitHandle.WaitAny(wake, !_trackOnly ? SafetyPollMs : _restoreApps is null ? TrackPollMs : GuardPollMs);
                 if (woke == 0) break;
                 woken = woke == 1;
                 storeChanged = woke == 2;
             } while (true);
 
-            Detach();
-            Restore();
+            // Still watching the endpoints: the user may open a copy before the unmute is in effect.
+            try { Restore(); }
+            finally
+            {
+                _closed = true;
+                Detach();
+            }
         }
         finally
         {
@@ -288,7 +327,7 @@ internal sealed partial class AudioMuter
     /// <summary>Called on an audio-service thread for an endpoint event. Never blocks: the audio thread does the work.</summary>
     internal void OnDeviceEvent(nint deviceId, string what)
     {
-        if (_stopping) return;
+        if (_closed) return;
         string? id = deviceId == 0 ? null : Marshal.PtrToStringUni(deviceId);
         if (id is not null && what != "default") lock (_gate) _staleEndpoints.Add(id);
         _wake.Set();
@@ -380,7 +419,16 @@ internal sealed partial class AudioMuter
                 int hr = m.Volume.SetMute(on || m.OriginallyMuted ? 1 : 0, EventContext);
                 if (hr < 0) { failed++; continue; } // a session whose process has exited
                 changed++;
-                if (on && !m.OriginallyMuted) Journal(m.AppKey);
+            }
+            foreach (var app in _muted.Values.Where(m => !m.OriginallyMuted).Select(m => m.AppKey).Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                if (on)
+                {
+                    _unmutedAt.Remove(app);
+                    AudioJournal.Add(app);
+                    Journaled(app);
+                }
+                else NoteUnmuted(app);
             }
             if (on) foreach (var app in _muted.Values.Select(m => m.AppKey).Distinct(StringComparer.OrdinalIgnoreCase)) GuardOutside(app);
         }
@@ -391,11 +439,20 @@ internal sealed partial class AudioMuter
         MutingChanged?.Invoke(on);
     }
 
-    /// <summary>Records that this run muted <paramref name="appKey"/>; the first time, starts the watchdog.</summary>
-    private void Journal(string appKey)
+    /// <summary>This run now has a journal entry for <paramref name="appKey"/>; the first time, starts the watchdog. Call under _gate.</summary>
+    private void Journaled(string appKey)
     {
-        AudioJournal.Add(appKey);
+        _claimed.Add(appKey);
         if (Interlocked.Exchange(ref _journaled, 1) == 0 && _onJournaled is { } cb) ThreadPool.QueueUserWorkItem(_ => cb());
+    }
+
+    /// <summary>The app was unmuted while it runs. Its entry stays, with the time: the unmute must still take effect. Call under _gate.</summary>
+    private void NoteUnmuted(string appKey)
+    {
+        if (!_claimed.Contains(appKey)) return;
+        long at = PersistedMute.NowAfterOwnWrites();
+        _unmutedAt[appKey] = at;
+        AudioJournal.MarkUnmuted(ParallelRuns.Own, appKey, at);
     }
 
     private void EnumerateExisting(IAudioSessionManager2 manager, string via)
@@ -412,10 +469,10 @@ internal sealed partial class AudioMuter
     /// <summary>Called on an audio-service thread for every session created on a watched endpoint.</summary>
     internal void OnSessionCreated(nint newSession)
     {
-        if (_stopping || newSession == 0) return;
+        if (_closed || newSession == 0) return;
         // Never wait for _gate without a limit here: Windows holds its own audio lock during this call, and the thread that
         // has _gate may be waiting for that one. When it is busy, the audio thread enumerates the sessions right after.
-        if (!Monitor.TryEnter(_gate, CallbackLockMs)) 
+        if (!Monitor.TryEnter(_gate, CallbackLockMs))
         {
             Volatile.Write(ref _latePolls, LateCallbackPolls);
             _wake.Set();
@@ -454,7 +511,7 @@ internal sealed partial class AudioMuter
         if (pids is null) return; // the job could not be read: classify nothing (a poll retries), never "outside"
         if (!pids.Contains(pid))
         {
-            if (!_trackOnly) HandleOutside(session, pid, via);
+            HandleOutside(session, pid, via);
             return;
         }
 
@@ -491,12 +548,17 @@ internal sealed partial class AudioMuter
 
             session.GetSessionIdentifier(out nint idPtr);
             string appKey = AppKey(TakeString(idPtr) ?? instance);
-            bool original = wasMuted != 0 && !AudioJournal.Contains(appKey); // journal: muted by a killed ghostspawn
-            // Only apps that must be unmuted again need a journal entry: an app that was muted stays right even if nobody
-            // restores it. Not muting (--allow-audio, or unmuted from the tray): the session is only tracked, so that a
-            // later Mute reaches it; one that starts with a mute a killed ghostspawn left behind gets its own state back.
-            if (mute && !original) Journal(appKey);
-            else if (!mute && wasMuted != 0 && !original) volume.SetMute(0, EventContext);
+            // Muted already: by the user, or by a ghostspawn whose unmute is still outstanding (the journal knows)? Only apps
+            // that must be unmuted again get an entry: an app the user had muted stays right even if nobody restores it.
+            bool original = false;
+            if (mute || wasMuted != 0)
+            {
+                original = AudioJournal.Claim(appKey, wasMuted != 0, mute, out bool journaled);
+                if (journaled) Journaled(appKey);
+            }
+            // Not muting (--allow-audio, or unmuted from the tray): the session is only tracked, so that a later Mute
+            // reaches it; one that starts with a mute another ghostspawn left behind gets its own state back.
+            if (!mute && wasMuted != 0 && !original && volume.SetMute(0, EventContext) >= 0) NoteUnmuted(appKey);
             _muted[instance] = new Muted(volume, pid, appKey, original);
             _appOriginallyMuted.TryAdd(appKey, original); // the first session of the app tells its pre-ghostspawn state
             if (!mute)
@@ -516,58 +578,97 @@ internal sealed partial class AudioMuter
     /// <summary>
     /// A session of a process outside the job. A new one (notification) of an app ghostspawn is muting that
     /// inherited the persisted mute is unmuted once; every one is remembered for <see cref="GuardOutside"/>.
+    /// A watchdog only remembers them while its ghostspawn lives, and unmutes from <see cref="Guard"/> on.
     /// </summary>
     private void HandleOutside(IAudioSessionControl2 session, uint pid, string via)
     {
-        if (IsOtherRun(pid)) return;
+        bool isNew = via == "notification" || (via == "poll" && Volatile.Read(ref _latePolls) > 0);
+        if (IsOtherRun(pid) is var other && other != false)
+        {
+            if (other is null && isNew) lock (_gate) _undecided.Add(pid); // still a new session when a poll knows more
+            return;
+        }
         session.GetSessionInstanceIdentifier(out nint instPtr);
         string? instance = TakeString(instPtr);
         if (instance is null) return;
+        bool expired = session.GetState(out int state) >= 0 && state == AudioSessionStateExpired;
         var volume = (ISimpleAudioVolume)session;
         lock (_gate)
         {
-            if (_stopping) return;
+            if (_closed) return;
+            if (expired) { _outside.Remove(instance); return; } // its process is gone; do not keep the session alive
             if (_outside.TryGetValue(instance, out var known))
             {
                 known.SeenRound = _pollRound;
                 if (volume.GetMute(out int nowMuted) < 0) return;
+                if (nowMuted != 0 && !known.Muted && _guarding) _userMutedApps.Add(known.AppKey);
                 known.Muted = nowMuted != 0;
-                if (known.Muted) _userMutedPids.Add(pid); // muted after ghostspawn saw it: the user's choice
+                if (known.Muted && (!_trackOnly || _guarding)) _userMutedPids.Add(pid); // muted after ghostspawn saw it: the user's choice
                 return;
             }
 
             session.GetSessionIdentifier(out nint idPtr);
             string appKey = AppKey(TakeString(idPtr) ?? instance);
             if (volume.GetMute(out int muted) < 0) return;
-            var entry = new Outside(volume, pid, appKey) { Muted = muted != 0, SeenRound = _pollRound };
+            if (muted != 0 && WaitGone(pid, 0)) return; // a process that is just ending, perhaps of a job: not a copy in use
+            var entry = new Outside(volume, pid, appKey) { Muted = muted != 0, SeenRound = _pollRound, FirstSeenMs = _clock.ElapsedMilliseconds };
             _outside[instance] = entry;
+            // A new session, not one that already existed. Once the run is over, every one seen for the first time is new.
+            isNew |= _undecided.Remove(pid) || (_guarding && via != "initial enumeration");
 
-            if (!entry.Muted) return;
-            bool inherited = (via == "notification" || (via == "poll" && Volatile.Read(ref _latePolls) > 0)) // a new session, not one that already existed
-                && _appOriginallyMuted.TryGetValue(appKey, out bool wasMuted) && !wasMuted // an app ghostspawn muted, unmuted before
-                && !_userMutedPids.Contains(pid);                                       // the user has not muted this process
-            if (!inherited)
+            if (!entry.Muted || (_trackOnly && !_guarding)) return;
+            if (isNew && IsOurs(appKey) && !_userMutedPids.Contains(pid)) UnmuteOutside(entry);
+            else _userMutedPids.Add(pid);
+        }
+    }
+
+    /// <summary>True for an app ghostspawn (or, in watchdog mode, the killed ghostspawn) muted and that was unmuted before. Call under _gate.</summary>
+    private bool IsOurs(string appKey) =>
+        _trackOnly ? _restoreApps?.ContainsKey(appKey) == true : _appOriginallyMuted.TryGetValue(appKey, out bool wasMuted) && !wasMuted;
+
+    /// <summary>Unmutes a copy outside the job that started with the mute Windows persisted for the app. Call under _gate.</summary>
+    private void UnmuteOutside(Outside o)
+    {
+        int hr = o.Volume.SetMute(0, EventContext);
+        if (hr < 0) { _log?.Invoke($"audio: unmuting new session of pid {o.Pid} (outside the job) failed: 0x{hr:X8}"); return; }
+        o.Muted = false;
+        OutsideUnmuted++;
+        _log?.Invoke($"audio: unmuted new session of pid {o.Pid} ({ShortApp(o.AppKey)}, outside the job) at +{_clock.ElapsedMilliseconds} ms: " +
+                     "it inherited the mute Windows persisted for the app");
+    }
+
+    /// <summary>
+    /// The run is over, but until Windows applies the unmute (~5 s, see <see cref="Settle"/>) a copy the user opens still
+    /// starts muted: from now on, a muted session that shows up is unmuted once, however it was found. A watchdog also
+    /// takes over the copies that opened in the last moments before its ghostspawn was killed.
+    /// </summary>
+    private void StartGuarding()
+    {
+        lock (_gate)
+        {
+            if (_guarding) return;
+            _guarding = true;
+            if (!_trackOnly) return;
+            foreach (var o in _outside.Values)
             {
-                _userMutedPids.Add(pid);
-                return;
+                if (o.Volume.GetMute(out int muted) < 0) continue;
+                o.Muted = muted != 0;
+                if (!o.Muted) continue;
+                if (IsOurs(o.AppKey) && _clock.ElapsedMilliseconds - o.FirstSeenMs < JustOpenedMs) UnmuteOutside(o);
+                else _userMutedPids.Add(o.Pid);
             }
-            int hr = volume.SetMute(0, EventContext);
-            if (hr < 0) { _log?.Invoke($"audio: unmuting new session of pid {pid} (outside the job) failed: 0x{hr:X8}"); return; }
-            entry.Muted = false;
-            OutsideUnmuted++;
-            _log?.Invoke($"audio: unmuted new session of pid {pid} ({ShortApp(appKey)}, outside the job) at +{_clock.ElapsedMilliseconds} ms: " +
-                         "it inherited the mute Windows persisted for the app");
         }
     }
 
     /// <summary>
     /// A process of another ghostspawn run that is muting the same app is neither the user's copy nor ours: leave it to
     /// that run. Decided once per pid: a run publishes its job before its command starts, so the answer cannot change.
+    /// Null while it cannot be told.
     /// </summary>
-    private bool IsOtherRun(uint pid)
+    private bool? IsOtherRun(uint pid)
     {
         lock (_gate) { if (_otherRunPids.TryGetValue(pid, out bool known)) return known; }
-        bool other = ParallelRuns.IsInOtherRun(pid);
+        if (ParallelRuns.IsInOtherRun(pid) is not { } other) return null;
         lock (_gate) _otherRunPids[pid] = other;
         if (other) _log?.Invoke($"audio: pid {pid} belongs to another ghostspawn run: left to that run");
         return other;
@@ -608,7 +709,7 @@ internal sealed partial class AudioMuter
     /// </summary>
     private HashSet<uint>? JobPids()
     {
-        try { return new HashSet<uint>(_job.ProcessIds); }
+        try { return _job is null ? [] : new HashSet<uint>(_job.ProcessIds); }
         catch (Exception ex)
         {
             lock (_gate)
@@ -620,73 +721,196 @@ internal sealed partial class AudioMuter
         }
     }
 
+    /// <summary>An app whose unmute is not in effect for new copies yet.</summary>
+    private sealed class Unmuting(string app)
+    {
+        public string App { get; } = app;
+        public long Since { get; set; }      // when it was unmuted (UTC FILETIME)
+        public bool Unmuted { get; set; }    // the audio service has accepted an unmute
+        public long Deadline { get; set; }
+        public long LastDeadline { get; init; }
+    }
+
     private void Restore()
     {
+        StartGuarding();
         Muted[] all;
         lock (_gate) { all = _muted.Values.ToArray(); _muted.Clear(); }
+        var ownedApps = _restoreApps;
+        if (_trackOnly && ownedApps is null) { ReleaseSessions(all); return; } // clean exit: ghostspawn has unmuted them itself
+
         var cmp = StringComparer.OrdinalIgnoreCase;
         // Both ghostspawn and the watchdog restore only after the job's processes were killed: wait for them to be gone
         // (the job counts them out before they are), then for their sessions to expire.
         var dead = all.Select(m => m.Pid).Distinct().Where(pid => WaitGone(pid, ExitWaitMs)).ToHashSet();
         AwaitExpired(all, dead);
-        if (_trackOnly)
+
+        RunId run = _trackOnly ? _restoreRun : ParallelRuns.Own;
+        int timeoutMs = _trackOnly ? WatchdogCommitTimeoutMs : CommitTimeoutMs;
+        long start = PersistedMute.Now();
+        var apps = new Dictionary<string, Unmuting>(cmp);
+        string[] claimed;
+        lock (_gate) claimed = ownedApps is not null ? ownedApps.Keys.ToArray() : _claimed.ToArray();
+        foreach (string app in claimed)
         {
-            foreach (var m in all)
-                if (_restoreOnly?.Contains(m.AppKey) == true && m.Volume.SetMute(0, EventContext) >= 0)
-                    _restoredApps.Add(m.AppKey);
-            // A tree-kill ends the processes before the watchdog wakes up; their sessions may have expired, so clear
-            // the mute Windows persisted for the apps directly as well.
-            if (_restoreOnly is { Count: > 0 } only)
+            // Unmuted before (from the tray, or by ghostspawn before it was killed itself)? Then that time counts.
+            long before = ownedApps is not null ? ownedApps[app] : _unmutedAt.GetValueOrDefault(app);
+            bool already = before != 0 && all.Where(m => cmp.Equals(m.AppKey, app)).All(m => m.Volume.GetMute(out int muted) < 0 || muted == 0);
+            apps[app] = new Unmuting(app)
             {
-                var reg = PersistedMute.Unmute(only, _log);
-                PersistedCleared += reg.Cleared;
-                _restoredApps.UnionWith(only.Where(a => !reg.Failed.Contains(a)));
-            }
-            else ReleaseSessions(all); // only letting go: ghostspawn has unmuted them itself
-            return;
+                Since = already ? before : 0,
+                Unmuted = already,
+                Deadline = already ? Math.Max(before + Ms(timeoutMs), start + Ms(2000)) : start + Ms(timeoutMs),
+                LastDeadline = start + Ms(2 * timeoutMs),
+            };
         }
+
+        // First the mute Windows persisted (outside an app container that takes effect at once), then the sessions: the audio
+        // service's own write, some seconds from now, is then later than ours and proves that the unmute is in effect.
+        var persisted = PersistedMute.Unmute(apps.Values.Where(a => a.Since == 0).Select(a => a.App), _log);
+        PersistedCleared += persisted.Cleared;
+        long now = PersistedMute.NowAfterOwnWrites();
+        foreach (var a in apps.Values.Where(a => a.Since == 0)) a.Since = now;
         int restored = 0, failed = 0;
-        var failedApps = new HashSet<string>(cmp);
-        // Apps whose process died while ghostspawn had their session muted: the audio service recorded them as muted.
-        string[] diedMuted = all.Where(m => !m.OriginallyMuted && dead.Contains(m.Pid)).Select(m => m.AppKey).Distinct(cmp).ToArray();
-        DateTime unmutedAt = DateTime.UtcNow;
         foreach (var m in all)
         {
+            if (_trackOnly && !apps.ContainsKey(m.AppKey)) continue;
             int hr = m.Volume.SetMute(m.OriginallyMuted ? 1 : 0, EventContext);
-            if (hr < 0) { failed++; failedApps.Add(m.AppKey); _log?.Invoke($"audio: restoring pid {m.Pid} failed: 0x{hr:X8}"); continue; }
+            if (hr < 0) { failed++; _log?.Invoke($"audio: restoring pid {m.Pid} failed: 0x{hr:X8}"); continue; }
             restored++;
-            _restoredApps.Add(m.AppKey);
+            if (!m.OriginallyMuted && apps.TryGetValue(m.AppKey, out var a)) a.Unmuted = true;
         }
+
+        // The journal knows from here on that the unmute is under way (and since when), in case this process is killed too.
+        // An app a newer or still running ghostspawn mutes as well is that one's to restore.
+        var pending = apps.Values.Where(a => !HandedOver(run, a)).ToList();
         if (all.Length > 0) BeforeRelease?.Invoke();
         ReleaseSessions(all);
+        var stuck = Settle(run, pending);
 
-        // The processes are gone, and a session can expire with them, so SetMute(false) does not always reach the
-        // mute Windows persists for the app: clear that in the registry too, and keep clearing it for a moment in case
-        // the audio service writes a dying session's (muted) state after us.
-        string[] unmute = all.Where(m => !m.OriginallyMuted).Select(m => m.AppKey).Distinct(cmp).ToArray();
-        var persisted = PersistedMute.UnmuteAndSettle(unmute, RegistrySettleMs, _log);
-        PersistedCleared += persisted.Cleared;
-        foreach (string app in unmute)
-        {
-            if (persisted.Failed.Contains(app)) failedApps.Add(app);
-            else if (failedApps.Remove(app)) _restoredApps.Add(app); // the session was gone, but the persisted state is right
-        }
-        // The unmute of those expired sessions reaches a new copy of the app only at the audio service's next commit
-        // (~5 s), or when the last process holding the session (this one or the watchdog) lets go of it, which races a
-        // copy started right after ghostspawn exits. Wait for the commit, so that ghostspawn's exit means "restored".
-        string[] pending = diedMuted.Where(a => !failedApps.Contains(a)).ToArray();
-        // Measured: releasing the last reference alone leaves 7 of 15 copies started right after ghostspawn muted; with
-        // this wait, none. So the wait stays, even though ghostspawn now releases last.
-        if (pending.Length > 0) PersistedMute.WaitForCommit(pending, unmutedAt, CommitTimeoutMs, _log);
-
-        foreach (var key in all.Select(m => m.AppKey).Distinct(cmp).Where(k => !failedApps.Contains(k))) AudioJournal.Remove(key);
         if (all.Length > 0)
             _log?.Invoke($"audio: restored original mute state of {restored} session(s)" + (failed > 0 ? $", {failed} failed" : "") +
-                         $" (caught {MutedByNotification} by notification, {MutedByEnumeration} by enumeration" +
+                         (_trackOnly ? "" : $" (caught {MutedByNotification} by notification, {MutedByEnumeration} by enumeration") +
                          (OutsideUnmuted > 0 ? $"; unmuted {OutsideUnmuted} session(s) outside the job" : "") +
-                         (PersistedCleared > 0 ? $"; cleared Windows' persisted mute {PersistedCleared} time(s)" : "") + ")");
-        if (failedApps.Count > 0)
-            Console.Error.WriteLine($"ghostspawn: audio: could not restore {failedApps.Count} app(s); if an app stays muted, unmute it in the Volume mixer");
+                         (PersistedCleared > 0 ? $"; cleared Windows' persisted mute {PersistedCleared} time(s)" : "") + (_trackOnly ? "" : ")"));
+        foreach (var a in stuck)
+        {
+            _log?.Invoke($"audio: could not unmute {ShortApp(a.App)}; left for the next ghostspawn run");
+            if (_trackOnly) AudioJournal.Abandon(run, a.App); // ghostspawn itself leaves its entry: its watchdog tries once more
+        }
+        if (stuck.Count > 0 && !_trackOnly)
+            Console.Error.WriteLine($"ghostspawn: audio: could not restore {stuck.Count} app(s); if an app stays muted, unmute it in the Volume mixer");
+    }
+
+    private bool HandedOver(RunId run, Unmuting a)
+    {
+        var (outcome, since) = AudioJournal.Settle(run, a.App, a.Unmuted ? a.Since : 0, evidence: 0, graceMs: 0);
+        a.Since = Math.Max(a.Since, since);
+        if (outcome != AudioJournal.Outcome.HandedOver) return false;
+        LogHandover(a);
+        return true;
+    }
+
+    private void LogHandover(Unmuting a) =>
+        _log?.Invoke($"audio: handed {ShortApp(a.App)} over to another ghostspawn run that mutes it now");
+
+    /// <summary>
+    /// Stays until the unmute of <paramref name="pending"/> is in effect, i.e. until a copy of the app that starts now starts
+    /// unmuted, and only then takes the app out of the journal. Returns the apps for which that did not work out.
+    ///
+    /// Measured (2026-12-24, see <see cref="PersistedMute"/>): a copy that starts after the unmute but before the audio service
+    /// has written it down, normally 5 s later, still starts muted. Up to 0.4.2 the watchdog cleaned the journal at once, so a
+    /// ghostspawn started in that window took the mute for the user's own and put it back at its end, for good. Therefore:
+    ///  * the proof is the audio service's own write to its store after the unmute, not a fixed wait. A write within the first
+    ///    second is not trusted alone, since it can be the late record of the process's death: then the full window passes;
+    ///  * the journal entry stays until then. A ghostspawn that starts the app meanwhile sees that the mute is ghostspawn's,
+    ///    adds a newer entry, and this one steps back at its next look, without touching the new run's session or entry;
+    ///  * a copy the user opens meanwhile is unmuted when its session appears (<see cref="HandleOutside"/>). If the user mutes
+    ///    it after that, that is their choice and ends the wait.
+    /// </summary>
+    private List<Unmuting> Settle(RunId run, List<Unmuting> pending)
+    {
+        var stuck = new List<Unmuting>();
+        if (pending.Count == 0) return stuck;
+        using var store = PersistedMute.Watcher.TryCreate();
+        WaitHandle[] wake = store is null ? [_wake] : [_wake, store.Changed];
+        bool woken = false;
+        while (true)
+        {
+            LookForNewCopies(woken);
+            foreach (var a in pending.ToArray())
+            {
+                if (!SettleOne(run, a, out bool gaveUp)) continue;
+                pending.Remove(a);
+                if (gaveUp) stuck.Add(a);
+            }
+            if (pending.Count == 0) return stuck;
+            int woke = WaitHandle.WaitAny(wake, GuardPollMs);
+            woken = woke == 0;
+            if (woke == 1) store!.Arm(); // before reading it, so a change made meanwhile signals again
+        }
+    }
+
+    private void LookForNewCopies(bool devicesChanged)
+    {
+        try
+        {
+            if (devicesChanged && _enumerator is not null) AttachNewEndpoints(_enumerator);
+            else foreach (var m in Snapshot()) EnumerateExisting(m, "poll");
+        }
+        catch (Exception ex) { _log?.Invoke($"audio: poll failed: {ex.Message}"); }
+    }
+
+    /// <summary>True once nothing is left to do for the app.</summary>
+    private bool SettleOne(RunId run, Unmuting a, out bool gaveUp)
+    {
+        gaveUp = false;
+        bool UserMuted() { lock (_gate) return _userMutedApps.Contains(a.App); }
+        var state = PersistedMute.Observe(a.App);
+        long now = PersistedMute.Now();
+        if (state.Muted && !UserMuted())
+        {
+            // A dying session's late record, or an entry of another device: undo it, and wait for a write after that.
+            var cleared = PersistedMute.Unmute([a.App], _log);
+            if (cleared.Cleared > 0)
+            {
+                PersistedCleared += cleared.Cleared;
+                a.Since = PersistedMute.NowAfterOwnWrites();
+                a.Deadline = Math.Min(a.LastDeadline, Math.Max(a.Deadline, now + Ms(CommitTimeoutMs)));
+            }
+        }
+        bool inEffect = !state.Muted && state.ServiceWrite >= a.Since
+            && (state.ServiceWrite >= a.Since + Ms(EarlyWriteMs) || now >= a.Since + Ms(CommitWindowMs));
+        bool late = now >= a.Deadline;
+        gaveUp = late && !inEffect && (state.Muted || !a.Unmuted);
+        if (inEffect || late) LookForNewCopies(false); // a copy opened just before the commit may only show up now
+        bool userMuted = UserMuted();
+
+        long evidence = userMuted || (late && !gaveUp) ? long.MaxValue : inEffect ? state.ServiceWrite : 0;
+        var (outcome, since) = AudioJournal.Settle(run, a.App, a.Unmuted ? a.Since : 0, evidence, graceMs: userMuted ? 0 : inEffect ? 5000 : 15000);
+        if (outcome == AudioJournal.Outcome.Waiting)
+        {
+            a.Since = Math.Max(a.Since, since); // an older run handed over to this one after a later unmute
+            return gaveUp;
+        }
+        gaveUp = false;
+        if (outcome == AudioJournal.Outcome.HandedOver) LogHandover(a);
+        else if (userMuted) _log?.Invoke($"audio: the user muted their own copy of {ShortApp(a.App)}: left as it is");
+        else if (inEffect) _log?.Invoke($"audio: unmuted {ShortApp(a.App)}: the audio service committed the restored state after {(state.ServiceWrite - a.Since) / 10000} ms");
+        else _log?.Invoke($"audio: unmuted {ShortApp(a.App)}: no commit by the audio service seen within {(now - a.Since) / 10000} ms");
+        return true;
+    }
+
+    private const int EarlyWriteMs = 1000;
+    private const int CommitWindowMs = 6500;
+    private static long Ms(int ms) => ms * 10_000L;
+
+    private void DropSessions()
+    {
+        Muted[] all;
+        lock (_gate) { all = _muted.Values.ToArray(); _muted.Clear(); }
+        ReleaseSessions(all);
+        _letGoDone.Set();
     }
 
     /// <summary>
@@ -696,7 +920,7 @@ internal sealed partial class AudioMuter
     /// Measured on Windows 11 (2026-12-12): when a session's process dies, the audio service records the session's mute
     /// at that moment as the state the app's next session starts with. That happens asynchronously. A SetMute(false)
     /// that arrives before it is overwritten by the death's "muted", and the next normal start of the app is muted. A
-    /// SetMute(false) after it is kept, and takes effect at the service's next commit (see PersistedMute.WaitForCommit).
+    /// SetMute(false) after it is kept, and takes effect at the service's next commit (see <see cref="Settle"/>).
     /// Sessions of processes that still run are never expired and are not waited for.
     /// </summary>
     private void AwaitExpired(Muted[] sessions, HashSet<uint> dead)
@@ -810,49 +1034,133 @@ internal static class AudioJournal
 
     private static StringComparer Cmp => StringComparer.OrdinalIgnoreCase;
 
-    /// <summary>True if some ghostspawn muted <paramref name="key"/> and has not restored it (yet).</summary>
-    public static bool Contains(string key) => Locked(j => j.Apps.Contains(key, Cmp) || j.Entries.Any(e => Cmp.Equals(e.App, key)), write: false);
-
-    /// <summary>Records that this process muted <paramref name="key"/>.</summary>
-    public static void Add(string key) => Locked(j =>
-    {
-        int me = Environment.ProcessId;
-        if (!j.Entries.Any(e => e.Pid == me && Cmp.Equals(e.App, key))) j.Entries.Add(new JournalEntry { App = key, Pid = me, Start = SelfStart.Value });
-        return true;
-    }, write: true);
-
     /// <summary>
-    /// This process restored <paramref name="key"/>: drops its own entry and every leftover of it (ownerless, or owned
-    /// by a ghostspawn that is gone). Entries of other ghostspawns that are still running stay.
+    /// A session of <paramref name="app"/> has just been caught by this run. Returns true if the app was muted by the user
+    /// before (its mute is not ghostspawn's), and records this run as the app's newest owner if it will have to unmute it.
+    /// One step under the lock: an older run can only let go of the app before it (its unmute is in effect then) or after it
+    /// (and sees that a newer run has taken over).
     /// </summary>
-    public static void Remove(string key) => Locked(j =>
+    /// <param name="wasMuted">The session started muted.</param>
+    /// <param name="willMute">This run mutes it.</param>
+    public static bool Claim(string app, bool wasMuted, bool willMute, out bool journaled)
     {
-        int me = Environment.ProcessId;
-        j.Entries.RemoveAll(e => Cmp.Equals(e.App, key) && (e.Pid == me || !IsRunning(e)));
-        j.Apps.RemoveAll(a => Cmp.Equals(a, key));
-        return true;
-    }, write: true);
-
-    /// <summary>The apps owned by <paramref name="pid"/> (a ghostspawn that has exited).</summary>
-    public static List<string> OwnedBy(int pid) =>
-        Locked(j => j.Entries.Where(e => e.Pid == pid).Select(e => e.App).Distinct(Cmp).ToList(), write: false) ?? [];
-
-    /// <summary>
-    /// Drops the entries of <paramref name="pid"/>: the <paramref name="restored"/> apps are done, the others become
-    /// ownerless leftovers for the next run to repair (unless another owner still covers them).
-    /// </summary>
-    public static void ReleaseOwner(int pid, IReadOnlySet<string> restored) => Locked(j =>
-    {
-        foreach (var e in j.Entries.Where(e => e.Pid == pid).ToList())
+        bool original = wasMuted, added = false;
+        Locked(j =>
         {
-            j.Entries.Remove(e);
-            if (restored.Contains(e.App)) j.Apps.RemoveAll(a => Cmp.Equals(a, e.App));
-            else if (!j.Apps.Contains(e.App, Cmp)) j.Apps.Add(e.App);
-        }
-        return true;
-    }, write: true);
+            bool ours = j.Apps.Contains(app, Cmp) || j.Entries.Any(e => Cmp.Equals(e.App, app))
+                || j.Released.Any(r => Cmp.Equals(r.App, app) && r.Until > PersistedMute.Now());
+            original = wasMuted && !ours;
+            added = !original && (willMute || wasMuted);
+            return added && Put(j, app);
+        });
+        journaled = added;
+        return original;
+    }
 
-    private static readonly Lazy<long> SelfStart = new(() => StartTicks(Environment.ProcessId) ?? 0);
+    /// <summary>Records that this process mutes <paramref name="app"/> (again).</summary>
+    public static void Add(string app) => Locked(j => Put(j, app));
+
+    private static bool Put(JournalFile j, string app)
+    {
+        if (j.Entries.FirstOrDefault(e => Cmp.Equals(e.App, app) && IsOf(e, ParallelRuns.Own)) is { } mine)
+        {
+            if (mine.Since == 0) return false;
+            mine.Since = 0;
+            return true;
+        }
+        long newest = j.Entries.Where(e => Cmp.Equals(e.App, app)).Select(e => e.Generation).DefaultIfEmpty().Max();
+        j.Entries.Add(new JournalEntry { App = app, Pid = ParallelRuns.Own.Pid, Start = ParallelRuns.Own.Start, Generation = newest + 1 });
+        return true;
+    }
+
+    /// <summary>Run <paramref name="run"/> has unmuted <paramref name="app"/> at <paramref name="since"/>.</summary>
+    public static void MarkUnmuted(RunId run, string app, long since) => Locked(j =>
+    {
+        foreach (var e in j.Entries.Where(e => Cmp.Equals(e.App, app) && IsOf(e, run))) e.Since = Math.Max(e.Since, since);
+        return true;
+    });
+
+    public enum Outcome
+    {
+        /// <summary>The unmute is not in effect yet (or the journal could not be read): ask again.</summary>
+        Waiting,
+        /// <summary>Another run owns the app now; this one has nothing left to do for it.</summary>
+        HandedOver,
+        /// <summary>Done: the app is out of the journal.</summary>
+        Released,
+    }
+
+    /// <summary>
+    /// One step of the end of <paramref name="run"/>'s responsibility for <paramref name="app"/>, called by that run or its
+    /// watchdog. If another run that still lives, or one that muted the app later, owns the app as well, this run's entry goes
+    /// and theirs is left alone. Otherwise the app leaves the journal once <paramref name="evidence"/> shows that the last
+    /// unmute is in effect.
+    /// </summary>
+    /// <param name="since">When this run unmuted the app; 0 if it could not.</param>
+    /// <param name="evidence">Time of the write that proves an unmute; 0 for none, long.MaxValue to stop waiting.</param>
+    /// <param name="graceMs">A mute seen this long after the release still counts as ghostspawn's: a session that was created
+    /// just before the unmute took effect may be looked at only after it.</param>
+    /// <returns>Also the time from which on a write counts as proof.</returns>
+    public static (Outcome Outcome, long Since) Settle(RunId run, string app, long since, long evidence, int graceMs)
+    {
+        var result = (Outcome.Waiting, since);
+        Locked(j =>
+        {
+            var entries = j.Entries.Where(e => Cmp.Equals(e.App, app)).ToList();
+            var mine = entries.Where(e => IsOf(e, run)).MaxBy(e => e.Generation);
+            var next = entries.Where(e => !IsOf(e, run) && (IsNewer(e, mine) || IsRunning(e))).MaxBy(e => (e.Generation, e.Start));
+            if (next is not null)
+            {
+                // If it is waiting for its unmute already, ours may be the later one.
+                if (next.Since != 0) next.Since = Math.Max(next.Since, since);
+                j.Entries.RemoveAll(e => Cmp.Equals(e.App, app) && IsOf(e, run));
+                result = (Outcome.HandedOver, since);
+                return true;
+            }
+            long last = Math.Max(since, mine?.Since ?? 0);
+            if (evidence != 0 && evidence >= last)
+            {
+                // With it go the leftovers of runs before this one: they are repaired as well.
+                j.Entries.RemoveAll(e => Cmp.Equals(e.App, app));
+                j.Apps.RemoveAll(a => Cmp.Equals(a, app));
+                j.Released.RemoveAll(r => Cmp.Equals(r.App, app));
+                if (graceMs > 0) j.Released.Add(new ReleasedApp { App = app, Until = PersistedMute.Now() + graceMs * 10_000L });
+                result = (Outcome.Released, last);
+                return true;
+            }
+            result = (Outcome.Waiting, last);
+            if (mine is null || mine.Since == last) return false;
+            mine.Since = last;
+            return true;
+        });
+        return result;
+    }
+
+    /// <summary>The apps <paramref name="run"/> has not restored yet, with the time it unmuted them (0: still muted).</summary>
+    public static Dictionary<string, long> OwnedBy(RunId run)
+    {
+        var apps = new Dictionary<string, long>(Cmp);
+        Locked(j =>
+        {
+            foreach (var e in j.Entries.Where(e => IsOf(e, run))) apps[e.App] = Math.Max(apps.GetValueOrDefault(e.App), e.Since);
+            return false;
+        });
+        return apps;
+    }
+
+    /// <summary>Nobody could unmute <paramref name="app"/> for <paramref name="run"/>: it becomes an ownerless leftover, which the
+    /// next run that mutes the app repairs.</summary>
+    public static void Abandon(RunId run, string app) => Locked(j =>
+    {
+        if (j.Entries.RemoveAll(e => Cmp.Equals(e.App, app) && IsOf(e, run)) == 0) return false;
+        if (!j.Apps.Contains(app, Cmp)) j.Apps.Add(app);
+        return true;
+    });
+
+    private static bool IsOf(JournalEntry e, RunId run) => e.Pid == run.Pid && (e.Start == run.Start || e.Start == 0 || run.Start == 0);
+
+    private static bool IsNewer(JournalEntry e, JournalEntry? than) =>
+        than is not null && (e.Generation, e.Start).CompareTo((than.Generation, than.Start)) > 0;
 
     /// <summary>True if the ghostspawn that owns <paramref name="e"/> still runs; the start time guards against PID reuse.</summary>
     private static bool IsRunning(JournalEntry e)
@@ -862,45 +1170,31 @@ internal static class AudioJournal
         try
         {
             if (Win32Process.WaitForSingleObject(h, 0) != Win32Process.WAIT_TIMEOUT) return false;
-            return e.Start == 0 || StartTicks(e.Pid) is not { } now || now == e.Start; // 0: entry of ghostspawn 0.3.3 or older
+            return e.Start == 0 || ParallelRuns.StartTicks(e.Pid) is not { } now || now == e.Start; // 0: entry of ghostspawn 0.3.3 or older
         }
         finally { Win32Process.CloseHandle(h); }
-    }
-
-    private static long? StartTicks(int pid)
-    {
-        try
-        {
-            using var p = Process.GetProcessById(pid);
-            return p.StartTime.ToUniversalTime().Ticks;
-        }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
-        {
-            return null;
-        }
     }
 
     /// <summary>
     /// The whole read-modify-write runs under the mutex (see <see cref="JournalStore"/>): concurrent runs and watchdogs
     /// each add or drop only their own entries, and none of them can overwrite another's update with a stale copy.
+    /// <paramref name="action"/> returns whether it changed anything.
     /// </summary>
-    private static T Locked<T>(Func<JournalFile, T> action, bool write)
+    private static void Locked(Func<JournalFile, bool> action)
     {
         try
         {
-            return JournalStore.WithLock(@"Local\GhostSpawn.AudioJournal", () =>
+            JournalStore.WithLock(@"Local\GhostSpawn.AudioJournal", () =>
             {
                 var journal = Read(out bool migrated);
-                T result = action(journal);
-                if (write || migrated) Write(journal);
+                if (action(journal) || migrated) Write(journal);
                 if (migrated) TryDelete(LegacyPath);
-                return result;
+                return 0;
             });
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TimeoutException)
         {
             Console.Error.WriteLine($"ghostspawn: audio journal {FilePath}: {ex.Message}");
-            return default!;
         }
     }
 
@@ -919,9 +1213,10 @@ internal static class AudioJournal
 
     private static void Write(JournalFile journal)
     {
-        if (journal.Apps.Count == 0 && journal.Entries.Count == 0) { TryDelete(FilePath); return; }
+        journal.Released.RemoveAll(r => r.Until <= PersistedMute.Now());
+        if (journal.Apps.Count == 0 && journal.Entries.Count == 0 && journal.Released.Count == 0) { TryDelete(FilePath); return; }
         Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-        journal.Version = 2;
+        journal.Version = 3;
         journal.Apps = journal.Apps.Order(Cmp).ToList();
         JournalStore.Write(FilePath, journal, JournalJson.Default.JournalFile);
     }
@@ -934,10 +1229,19 @@ internal static class AudioJournal
 
 internal sealed class JournalFile
 {
-    public int Version { get; set; } = 2;
+    public int Version { get; set; } = 3;
     /// <summary>Ownerless leftovers (and the whole journal of ghostspawn 0.3.1 and older).</summary>
     public List<string> Apps { get; set; } = [];
     public List<JournalEntry> Entries { get; set; } = [];
+    /// <summary>Apps whose unmute took effect moments ago (see AudioJournal.Settle). Older versions ignore and drop them.</summary>
+    public List<ReleasedApp> Released { get; set; } = [];
+}
+
+internal sealed class ReleasedApp
+{
+    public string App { get; set; } = "";
+    /// <summary>UTC FILETIME; the entry means nothing after it.</summary>
+    public long Until { get; set; }
 }
 
 internal sealed class JournalEntry
@@ -947,6 +1251,10 @@ internal sealed class JournalEntry
     public int Pid { get; set; }
     /// <summary>Start time (UTC ticks) of that process, so a reused PID is not mistaken for it; 0 in older journals.</summary>
     public long Start { get; set; }
+    /// <summary>Higher than that of every entry the app had when this run muted it: the newest owner restores the app.</summary>
+    public long Generation { get; set; }
+    /// <summary>When the run unmuted the app (UTC FILETIME); 0 while it is muted. The entry stays until that is in effect.</summary>
+    public long Since { get; set; }
 }
 
 [JsonSourceGenerationOptions(WriteIndented = true, PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]

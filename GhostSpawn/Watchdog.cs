@@ -18,12 +18,14 @@ namespace GhostSpawn;
 ///  * blocks on the parent process handle;
 ///  * on a normal shutdown the parent sets the release event once it has unmuted the sessions, and the watchdog drops its
 ///    references to them, so the parent is the last holder; it then waits for the parent to exit;
-///  * when the parent is gone: if it exited normally its journals are clean and the watchdog just exits. If not:
-///    while the job's processes still run (only ghostspawn was killed), it ends the job first, still muted (its own job
-///    handle kept KILL_ON_JOB_CLOSE from firing), so both kill paths continue the same way: wait until the processes
-///    have exited and their sessions expired, unmute the sessions it still holds, clear the mute Windows persisted for
-///    those apps in the registry (see <see cref="PersistedMute"/>), wait for the audio service to commit the unmute,
-///    and exit.
+///  * when the parent is gone: if it exited normally its journals are clean and the watchdog just exits. If not, it
+///    unmutes copies of the app the user opens from now on (they inherit the mute), and while the job's processes still
+///    run (only ghostspawn was killed) it ends the job first, still muted (its own job handle kept KILL_ON_JOB_CLOSE from
+///    firing), so both kill paths continue the same way: wait until the processes have exited and their sessions expired,
+///    unmute the sessions it still holds, and stay until the audio service has committed that, normally 5 s later. Only
+///    then does it take the app out of the journal (see AudioMuter.Settle);
+///  * if another ghostspawn mutes the same app by then, the watchdog hands the app over and exits: it touches neither that
+///    run's sessions nor its journal entry.
 /// If a step fails, the journal entries stay (ownerless) and the next ghostspawn run repairs them, as before.
 /// Diagnostics go to %USERPROFILE%\.ghostspawn\watchdog.log, since the watchdog has no console.
 /// </summary>
@@ -37,18 +39,15 @@ internal static class Watchdog
     /// <summary>The release event's name plus this: the event the watchdog sets once it holds no audio session any more.</summary>
     public const string ReleasedSuffix = ".done";
 
-    private const int RegistrySettleMs = 800; // watch briefly for a dying session's late registry write
-    private const int CommitTimeoutMs = 12000; // the audio service commits ~5 s after a change; never wait forever
-
     private static readonly string LogPath = Path.Combine(Path.GetDirectoryName(AudioJournal.FilePath)!, "watchdog.log");
 
-    /// <param name="releaseEvent">Set by a ghostspawn that is shutting down normally, once its processes are gone: the
-    /// watchdog then exits at once, which releases every reference it holds to the job's audio sessions. ghostspawn waits
-    /// for that before it unmutes, so ghostspawn holds the last reference, and its own release is what makes the audio
-    /// service apply the unmute (see AudioMuter.ReleaseSessions).</param>
+    /// <param name="parentRun">The ghostspawn that started this watchdog.</param>
+    /// <param name="releaseEvent">Set by a ghostspawn that is shutting down normally, once it has unmuted the job's audio
+    /// sessions: the watchdog then lets go of them, so ghostspawn holds the last reference (see AudioMuter.ReleaseSessions).</param>
     /// <param name="scope"><see cref="AudioScope"/> or <see cref="WpfScope"/>: the only state this watchdog may touch.</param>
-    public static int Run(int parentPid, string jobName, string readyEvent, string releaseEvent, string scope)
+    public static int Run(RunId parentRun, string jobName, string readyEvent, string releaseEvent, string scope)
     {
+        int parentPid = parentRun.Pid;
         bool audio = scope == AudioScope;
         nint parent = Win32Process.OpenProcess(Win32Process.SYNCHRONIZE | Win32Process.PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)parentPid);
         if (parent == 0 && System.Runtime.InteropServices.Marshal.GetLastPInvokeError() == Win32Process.ERROR_ACCESS_DENIED)
@@ -62,15 +61,13 @@ internal static class Watchdog
         AudioMuter? tracker = null;
         EventWaitHandle? release = null;
         if (!EventWaitHandle.TryOpenExisting(releaseEvent, out release)) release = null;
-        bool comOk = false;
-        DateTime? releasedAt = null;
         try
         {
-            if (job is not null)
+            if (audio)
             {
                 tracker = new AudioMuter(job, null, trackOnly: true);
                 tracker.Start();
-                comOk = tracker.Ready.Wait(5000);
+                tracker.Ready.Wait(5000);
             }
             Signal(readyEvent);
 
@@ -83,29 +80,24 @@ internal static class Watchdog
                 {
                     // Our parent has unmuted the sessions: let go of them. Then stay until it has exited. A kill of the process
                     // tree can still hit it now, before it has cleaned the journal and seen the unmute committed.
-                    releasedAt = DateTime.UtcNow;
-                    tracker?.RestoreAndStop(new HashSet<string>());
-                    tracker = null;
+                    tracker?.LetGo();
                     Signal(releaseEvent + ReleasedSuffix);
                     parentExit.WaitOne();
                 }
             }
-            ParallelRuns.Withdraw(parentPid); // a clean exit already did; a killed run could not
-            if (!audio)
+            if (tracker is null)
             {
+                ParallelRuns.Withdraw(parentPid); // a clean exit already did; a killed run could not
                 WpfRendering.RepairIfOrphaned(Log); // nothing to do after a clean exit
                 return 0;
             }
 
-            var apps = AudioJournal.OwnedBy(parentPid);
-            if (apps.Count == 0)
+            var apps = AudioJournal.OwnedBy(parentRun);
+            if (apps.Count > 0)
             {
-                tracker?.RestoreAndStop(new HashSet<string>()); // clean exit: nothing to undo
-                return 0;
+                Log($"ghostspawn pid {parentPid} exited without cleaning up: {apps.Count} muted app(s)");
+                tracker.Guard(parentRun, apps, Log);
             }
-
-            Log($"ghostspawn pid {parentPid} exited without cleaning up: {apps.Count} muted app(s)");
-            var appSet = new HashSet<string>(apps, StringComparer.OrdinalIgnoreCase);
             if (job is not null && SafeActive(job) > 0)
             {
                 // Only ghostspawn was killed, the job's processes still run. End them first, still muted (so nothing is
@@ -117,29 +109,9 @@ internal static class Watchdog
                 while (SafeActive(job) > 0 && sw.ElapsedMilliseconds < 5000) Thread.Sleep(20);
                 Log($"ended the job first: drained in {sw.ElapsedMilliseconds} ms, {SafeActive(job)} process(es) left");
             }
-            // The processes are gone (or going): the restore waits until they have exited and their sessions expired,
-            // then unmutes the sessions it still holds; the registry below covers builds that persist the mute there.
-            DateTime unmutedAt = releasedAt ?? DateTime.UtcNow;
-            IReadOnlySet<string> restored = tracker?.RestoreAndStop(appSet) ?? new HashSet<string>();
-
-            // Whatever happened to the sessions, clear the mute Windows persisted for the apps right away so the
-            // journal can be released immediately, then keep watching briefly in case the audio service writes a dying
-            // session's muted state after us.
-            var persisted = PersistedMute.Unmute(appSet, Log);
-            var done = new HashSet<string>(restored, StringComparer.OrdinalIgnoreCase);
-            done.UnionWith(apps.Where(a => !persisted.Failed.Contains(a)));
-            done.ExceptWith(persisted.Failed);
-            AudioJournal.ReleaseOwner(parentPid, done);
-            foreach (var app in apps)
-                Log(done.Contains(app)
-                    ? $"unmuted {app}{(restored.Contains(app) ? "" : " (persisted state only: no live session)")}"
-                    : $"could not unmute {app} (clearing Windows' persisted mute failed); left for the next ghostspawn run");
-
-            if (appSet.Count > 0) PersistedMute.UnmuteAndSettle(appSet, RegistrySettleMs, Log);
-            // A process that dies muted makes the audio service record the app as muted at once, and an unmute of its
-            // expired session only takes effect at the service's next commit (~5 s; see PersistedMute). Stay until that
-            // commit, so that "the watchdog has exited" means "the next start of the app is unmuted".
-            if (restored.Count > 0 || releasedAt is not null) PersistedMute.WaitForCommit(appSet, unmutedAt, CommitTimeoutMs, Log);
+            // Only now: until its processes are gone, other runs must recognise them as ghostspawn's, not the user's.
+            ParallelRuns.Withdraw(parentPid);
+            tracker.RestoreAndStop(); // "it has exited" means: the next start of the app is unmuted, or another run's to restore
             return 0;
         }
         catch (Exception ex)

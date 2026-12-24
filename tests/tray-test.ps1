@@ -114,7 +114,9 @@ try {
     Check (-not (Get-Process -Id $child -ErrorAction SilentlyContinue)) "stop: the wrapped app pid $child is gone"
     Check (@(Get-Process | Where-Object { $_.Path -eq $player }).Count -eq 0) "stop: no process of the app left"
     $journal = Join-Path $home_ 'audio-journal.json'
-    Check (-not ((Test-Path $journal) -and (Get-Content $journal -Raw) -match [regex]::Escape((Split-Path $player -Leaf)))) "stop: no audio journal entry left for the app"
+    # Apps ghostspawn still has to unmute ("released" lists apps that are done).
+    function InJournal([string]$leaf) { if (Test-Path $journal) { $j = Get-Content $journal -Raw | ConvertFrom-Json; @(@($j.apps) + @($j.entries | ForEach-Object { $_.app }) | Where-Object { $_ -match [regex]::Escape($leaf) }).Count -gt 0 } else { $false } }
+    Check (-not (InJournal (Split-Path $player -Leaf))) "stop: no audio journal entry left for the app"
     Check ((Get-ItemProperty $wpfKey -ErrorAction SilentlyContinue).DisableHWAcceleration -eq $wpfBefore -and -not (Test-Path (Join-Path $home_ 'wpf-render.json'))) "stop: WPF switch restored ('$((Get-ItemProperty $wpfKey -ErrorAction SilentlyContinue).DisableHWAcceleration)', was '$wpfBefore')"
     $wd = Wait-Until { @(Get-CimInstance Win32_Process -Filter "Name='ghostspawn.exe'" | Where-Object { $_.CommandLine -match "--watchdog $($r.Proc.Id) " }).Count -eq 0 } 10000
     Check $wd "stop: the run's watchdog has exited"
@@ -218,7 +220,7 @@ try {
         Stop-Run $rp
         $pExited = $rp.Proc.WaitForExit(20000)
         Check ($pExited -and $rp.Proc.ExitCode -eq 130) "flyout audio: the run stops cleanly (exit $(if ($pExited) { $rp.Proc.ExitCode } else { 'still running' }))"
-        Check (-not ((Test-Path $journal) -and (Get-Content $journal -Raw) -match [regex]::Escape($leafP))) "flyout audio: no journal entry left after toggling"
+        Check (-not (InJournal $leafP)) "flyout audio: no journal entry left after toggling"
         $copy = Start-Process $player -ArgumentList '8' -WindowStyle Hidden -PassThru
         $m = @(); for ($i = 0; $i -lt 100 -and $m.Count -eq 0 -and -not $copy.HasExited; $i++) { $m = @([GhostSpawnTests.AudioSessions]::List() | Where-Object { $_.Pid -eq $copy.Id } | ForEach-Object { $_.Muted }); if ($m.Count -eq 0) { Start-Sleep -Milliseconds 100 } }
         Stop-Process -Id $copy.Id -Force -ErrorAction SilentlyContinue

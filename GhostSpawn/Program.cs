@@ -57,8 +57,9 @@ if (args is ["--tray"]) return TrayIcon.Run();
 if (args.Length > 1 && args[0] == DetachedProcess.StubSwitch) return DetachedProcess.RunStub(args[1..]);
 
 // Internal: a detached helper a run starts to clean up after itself if it is killed (see Watchdog.cs).
-if (args.Length == 6 && args[0] == "--watchdog" && int.TryParse(args[1], NumberStyles.None, CultureInfo.InvariantCulture, out int parentPid))
-    return Watchdog.Run(parentPid, args[2], args[3], args[4], args[5]);
+if (args.Length == 7 && args[0] == "--watchdog" && int.TryParse(args[1], NumberStyles.None, CultureInfo.InvariantCulture, out int parentPid)
+    && long.TryParse(args[6], NumberStyles.None, CultureInfo.InvariantCulture, out long parentStart))
+    return Watchdog.Run(new RunId(parentPid, parentStart), args[2], args[3], args[4], args[5]);
 
 string? desktop = null, screenshot = null;
 TimeSpan? timeout = null;
@@ -133,7 +134,7 @@ catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
     return ExitUsage;
 }
 
-// "0.4.2+1a2b3c4": the version and the commit the build embeds, shortened (no commit when built outside a Git checkout).
+// "0.4.3+1a2b3c4": the version and the commit the build embeds, shortened (no commit when built outside a Git checkout).
 static string ShortVersion()
 {
     string full = Assembly.GetExecutingAssembly().GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "unknown";

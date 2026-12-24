@@ -163,7 +163,7 @@ internal sealed unsafe class GhostSpawner
                 var releasedEvent = new EventWaitHandle(false, EventResetMode.ManualReset, release + Watchdog.ReleasedSuffix);
                 string exe = Environment.ProcessPath ?? throw new InvalidOperationException("own path unknown");
                 string arguments = $"--watchdog {Environment.ProcessId} {CommandLineBuilder.Quote(_jobName)} " +
-                             $"{CommandLineBuilder.Quote(ready)} {CommandLineBuilder.Quote(release)} {scope}";
+                             $"{CommandLineBuilder.Quote(ready)} {CommandLineBuilder.Quote(release)} {scope} {ParallelRuns.OwnStartTicks}";
                 uint pid;
                 DetachedPlacement placement;
                 try { pid = DetachedProcess.StartOrphan(exe, arguments, explorerFallback: scope == Watchdog.AudioScope, out placement); }
