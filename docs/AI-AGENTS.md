@@ -22,4 +22,5 @@ launches the app, or a screen-control tool can still lead an agent past the rule
 a command starts a known GUI executable without `ghostspawn`, and on screen-control tools.
 
 What an agent cannot do through GhostSpawn (send input from the visible desktop, hear the app, test DWM composition)
-is listed in [LIMITATIONS.md](LIMITATIONS.md).
+is listed in [LIMITATIONS.md](LIMITATIONS.md). A panel that stays blank in the PNG is usually
+[drawn by the GPU](LIMITATIONS.md#direct3d-and-opengl-apps), not a crashed app.

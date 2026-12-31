@@ -48,7 +48,8 @@ switch. Most of these follow from the design in [ARCHITECTURE.md](ARCHITECTURE.m
 - **MessageBox and system sounds are not muted.** Windows plays `MessageBox`, `MessageBeep` and event sounds through
   the shared *System Sounds* session, which belongs to no single process. Muting it would silence the whole system,
   so ghostspawn leaves it alone. Audio played for the app by a process outside the job is not muted either.
-- **GPU-rendered windows other than WPF** may capture blank or stale. See below.
+- **GPU-rendered windows other than WPF** may capture blank or stale, in part or as a whole. The app itself keeps
+  working. See [Direct3D and OpenGL apps](#direct3d-and-opengl-apps).
 - **Console programs share ghostspawn's console.** Ctrl+C reaches both, and ghostspawn then terminates the job.
   TUIs that put the console in raw mode receive Ctrl+C as a keystroke instead.
 - **Windows PowerShell 5.1 mangles arguments that contain `"`** when it calls any native exe. Use `cmd` or
@@ -63,6 +64,9 @@ switch. Most of these follow from the design in [ARCHITECTURE.md](ARCHITECTURE.m
   UI-clicking scripts or screen-control tools running on your normal desktop cannot reach its windows. Drive the app
   through an in-app test API, or run the UI automation (Playwright/CDP, UI Automation) as part of the same
   `ghostspawn` invocation, so it lives on the hidden desktop too.
+- **Some buttons need a person.** An app can ignore generated clicks. Roblox Studio's MCP permissions window took
+  every automated click except those on *Save*, on the visible desktop too (December 2026). Ask the user to do such
+  a step instead of retrying it.
 - **Parallel runs** of independent apps are fully isolated (own desktop, job, screenshot, audio state). Two limits
   remain: single-instance apps (Chrome or Edge without a separate `--user-data-dir`) still hand off to an instance
   that is already running, and the WPF `DisableHWAcceleration` switch is per user, so while any `-s` run is active
@@ -86,5 +90,36 @@ before the command starts and restores the original afterwards:
 Side effect: a WPF app you start yourself while a `--screenshot` run is active also renders in software, which
 looks the same and uses a little more CPU. `--keep-gpu` turns this off.
 
-Other apps that present Direct3D/OpenGL frames in the same way can show the same blank capture. With `--verbose`,
-ghostspawn prints a hint when a window comes back as one flat colour.
+## Direct3D and OpenGL apps
+
+Whether such a window can be captured depends on how the app hands its frames to Windows. Measured with a small test
+program on a hidden desktop (Windows 11 build 26200, December 2026; Direct3D 11 on Intel and NVIDIA, OpenGL on Intel):
+
+| The app presents with | Capture |
+|---|---|
+| Direct3D 11, flip model (`DXGI_SWAP_EFFECT_FLIP_*`) | Correct, and later frames show up too |
+| Direct3D 11, blt model (`DXGI_SWAP_EFFECT_DISCARD`, `SEQUENTIAL`) | Blank: only the window background |
+| OpenGL (`SwapBuffers`) | Blank: only the window background |
+
+The test program does draw its frames: the back buffer holds the right picture, but a blt-model present never copies it
+to a window on a desktop that is not shown. `Present` returns `DXGI_STATUS_OCCLUDED` in both models. Direct3D's software
+renderer (WARP) makes no difference.
+
+**Example: Roblox Studio.** Its menus, tabs and titles capture fine, but the panels its engine draws (the start page,
+the Assistant settings window) come back white, also through Studio's own `capture_plugin_gui`. Clicks posted from inside
+the ghostspawn run do arrive, so a white panel does not mean that the app hangs. Studio's swap chains were not
+inspected.
+
+**Tried: Windows' flip-model override.** Windows can upgrade a blt-model app to the flip model. The undocumented
+per-app value `D3DBehaviors` = `WindowedSwapEffectUpgradeOverride=1`, next to a `Name` value with the exe's file name
+in a subkey of `HKCU\Software\Microsoft\Direct3D`, made every blt-model variant of the test program capture correctly,
+as long as it kept drawing. It does not help an app that stops drawing once `Present` reports
+`DXGI_STATUS_OCCLUDED`, which many games do to save power: its window keeps the first frame, or stays blank.
+
+It did not help Roblox Studio: with the override set, the start page and the 3D view were still plain white up to 38
+seconds after launch. Stopping when occluded would explain that, but it was not confirmed inside Studio. So ghostspawn
+does not set the override. The documented switch, *Optimizations for windowed games* (`SwapEffectUpgradeEnable=1;`),
+had no effect on the test program. Neither was tested with OpenGL.
+
+With `--verbose`, ghostspawn prints a hint when a whole window comes back as one flat colour. A window that is only
+partly blank, like Studio's, gives no hint.
