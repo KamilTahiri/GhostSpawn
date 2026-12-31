@@ -12,6 +12,8 @@ namespace GhostSpawn;
 /// different places (see GhostSpawner.StartWatchdog). Both run out of reach of a kill of the caller's
 /// process tree; where the caller's job forbids that, the audio watchdog runs under Explorer, and the WPF one stays
 /// in the job, because it needs the run's view of HKCU. The WPF one only waits for the parent and repairs the switch. The audio watchdog:
+///  * runs under Explorer too when its ghostspawn only sees a private copy of HKCU (scope <c>audio-store</c>). It then also does
+///    what that ghostspawn cannot: keep the mute Windows remembers for the apps at "unmuted" while they run;
 ///  * opens the run's job by name and holds references to the job's audio sessions (AudioMuter, track-only).
 ///    This is required: a session disappears as soon as its process dies, unless someone holds it, and only a
 ///    held session can still change the mute that Windows persists for the app;
@@ -36,6 +38,9 @@ internal static class Watchdog
 
     public const string AudioScope = "audio", WpfScope = "wpf";
 
+    /// <summary><see cref="AudioScope"/> for a ghostspawn whose HKCU is a private copy: this watchdog guards the real one.</summary>
+    public const string AudioStoreScope = "audio-store";
+
     /// <summary>The release event's name plus this: the event the watchdog sets once it holds no audio session any more.</summary>
     public const string ReleasedSuffix = ".done";
 
@@ -44,11 +49,12 @@ internal static class Watchdog
     /// <param name="parentRun">The ghostspawn that started this watchdog.</param>
     /// <param name="releaseEvent">Set by a ghostspawn that is shutting down normally, once it has unmuted the job's audio
     /// sessions: the watchdog then lets go of them, so ghostspawn holds the last reference (see AudioMuter.ReleaseSessions).</param>
-    /// <param name="scope"><see cref="AudioScope"/> or <see cref="WpfScope"/>: the only state this watchdog may touch.</param>
+    /// <param name="scope"><see cref="AudioScope"/>, <see cref="AudioStoreScope"/> or <see cref="WpfScope"/>: the only state this
+    /// watchdog may touch.</param>
     public static int Run(RunId parentRun, string jobName, string readyEvent, string releaseEvent, string scope)
     {
         int parentPid = parentRun.Pid;
-        bool audio = scope == AudioScope;
+        bool audio = scope is AudioScope or AudioStoreScope;
         nint parent = Win32Process.OpenProcess(Win32Process.SYNCHRONIZE | Win32Process.PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)parentPid);
         if (parent == 0 && System.Runtime.InteropServices.Marshal.GetLastPInvokeError() == Win32Process.ERROR_ACCESS_DENIED)
         {
@@ -65,16 +71,19 @@ internal static class Watchdog
         {
             if (audio)
             {
-                tracker = new AudioMuter(job, null, trackOnly: true);
+                // Should it end up in the container after all (no Explorer to start under), it has nothing to guard.
+                bool keepStore = scope == AudioStoreScope && !PersistedMute.IsPrivateCopy;
+                tracker = new AudioMuter(job, null, trackOnly: true, storeApps: keepStore ? () => AudioJournal.OwnedBy(parentRun).Keys : null, storeLog: Log);
                 tracker.Start();
-                tracker.Ready.Wait(5000);
             }
+            using var parentExit = parent == 0 ? null : new ManualResetEvent(false) { SafeWaitHandle = new Microsoft.Win32.SafeHandles.SafeWaitHandle(parent, ownsHandle: false) };
+            // A parent that is killed before we are ready needs us right away: copies the user opens now start muted.
+            if (tracker is not null) WaitHandle.WaitAny(parentExit is null ? [tracker.Ready.WaitHandle] : [tracker.Ready.WaitHandle, parentExit], 5000);
             Signal(readyEvent);
 
-            if (parent != 0)
+            if (parentExit is not null)
             {
                 // 0% CPU until the parent exits or releases us.
-                using var parentExit = new ManualResetEvent(false) { SafeWaitHandle = new Microsoft.Win32.SafeHandles.SafeWaitHandle(parent, ownsHandle: false) };
                 WaitHandle[] waits = release is null ? [parentExit] : [parentExit, release];
                 if (WaitHandle.WaitAny(waits) == 1)
                 {
@@ -96,7 +105,7 @@ internal static class Watchdog
             if (apps.Count > 0)
             {
                 Log($"ghostspawn pid {parentPid} exited without cleaning up: {apps.Count} muted app(s)");
-                tracker.Guard(parentRun, apps, Log);
+                tracker.Guard(parentRun, apps, ExitTime(parent), Log);
             }
             if (job is not null && SafeActive(job) > 0)
             {
@@ -125,6 +134,14 @@ internal static class Watchdog
             job?.Dispose();
             if (parent != 0) Win32Process.CloseHandle(parent);
         }
+    }
+
+    /// <summary>When the process ended (UTC FILETIME). If it was gone before we could open it: when we started, since it started us.</summary>
+    private static long ExitTime(nint process)
+    {
+        if (process != 0 && Win32Process.GetProcessTimes(process, out _, out long exit, out _, out _) && exit != 0) return exit;
+        using var self = System.Diagnostics.Process.GetCurrentProcess();
+        return self.StartTime.ToFileTimeUtc();
     }
 
     private static void Signal(string name)

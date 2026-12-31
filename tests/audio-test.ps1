@@ -280,7 +280,8 @@ Check (@(JournalApps | Where-Object { $_ -match $AppRx }).Count -eq 0) "no watch
 # 3d. true tree-kill, as an AI agent stops a command: everything it started dies at once, after Windows has persisted
 # the mute. Either its Job Object is terminated (one that allows breakaway, and one that forbids it), or the process tree
 # is walked by parent pid (taskkill /T). The watchdog must survive all three:
-# outside the job and the process tree, and under Explorer only where the job forbids breakaway.
+# outside the job and the process tree, and under Explorer only where the job forbids breakaway, or where this shell runs in
+# a packaged app's container, so that ghostspawn does not see the real registry entry (own-copy-test.ps1 covers what follows).
 #
 # Where Windows keeps the mute a new session of the app starts with depends on the build (see GhostSpawn\PersistedMute.cs):
 #  * older Windows 11 builds: the registry (PropertyStore value 5), which ghostspawn keeps at "unmuted" while it runs;
@@ -292,6 +293,8 @@ Check (@(JournalApps | Where-Object { $_ -match $AppRx }).Count -eq 0) "no watch
 # not a delay). Without a watchdog nothing alive can undo it on the newer builds: reported, not asserted;
 # 3e asserts that the next ghostspawn run of the app repairs it.
 Add-Type -Path "$PSScriptRoot\TreeJob.cs"
+Add-Type -Path "$PSScriptRoot\OutsideContainer.cs"
+$inContainer = [GhostSpawnTests.OutsideContainer]::CallerIsInside()
 Add-Type @'
 using System; using System.Diagnostics; using System.Runtime.InteropServices; using System.Threading; using Microsoft.Win32;
 namespace GhostSpawnTests {
@@ -356,7 +359,8 @@ foreach ($kind in 'tree-breakaway', 'tree-no-breakaway', 'tree-taskkill', 'tree-
     if ($watched) {
         Wait-Log $err 'watchdog pid \d+ started'
         $line = Select-String -Path $err -Pattern 'watchdog pid \d+ started.*' | Select-Object -First 1
-        Check ($line -and $line.Line -match "$(if ($kind -eq 'tree-no-breakaway') { 'breakaway not allowed: under Explorer' } else { "outside the caller's job and process tree" }).*, ready") "${kind}: the watchdog runs where it should ($(if ($line) { $line.Matches[0].Value }))"
+        $where = if ($inContainer) { "private copy here: under Explorer" } elseif ($kind -eq 'tree-no-breakaway') { 'breakaway not allowed: under Explorer' } else { "outside the caller's job and process tree" }
+        Check ($line -and $line.Line -match "$where.*, ready") "${kind}: the watchdog runs where it should ($(if ($line) { $line.Matches[0].Value }))"
     }
     Start-Sleep -Milliseconds $PersistMs   # past the audio service's commit of the mute (~5 s)
     $reg = RegistryMutes
@@ -426,6 +430,8 @@ if ((Part 'concurrent') -and -not $SkipConcurrent) {
     $g.WaitForExit()
     $log6 = @(Get-Content "$tmp\6.txt")
     $log6 | Where-Object { $_ -match 'audio: (muted|unmuted|restored)' } | ForEach-Object { "  $_" }
+    # Inside a packaged app's container it is the watchdog that clears the real entry.
+    if (Test-Path $wdLog) { $log6 += @(Get-Content $wdLog) }
     Check (@($log6 | Where-Object { $_ -match "unmuted new session of pid $($late.Id) |cleared the mute Windows persisted for $AppRx" }).Count -gt 0) "concurrent: log shows the persisted/inherited mute was cleared (so the scenario really happened)"
 
     # 4d: after ghostspawn exits, a new outside copy is unmuted, at once and after the persistence delay

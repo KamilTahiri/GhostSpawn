@@ -73,24 +73,29 @@ because they must live in different places:
 - Both start with `CREATE_BREAKAWAY_FROM_JOB`, through a stub (`ghostspawn --start-detached ...`) that starts the watchdog
   and exits at once. Agents stop a command by killing all of it, by job or by parent pid (`taskkill /T`): breakaway leaves
   the job, and with the stub gone no parent link leads to the watchdog.
-- Only where the caller's job forbids breakaway (some agent sandboxes), the **audio watchdog** is started as a child of the
-  user's Explorer instead (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`), because a watchdog that dies too leaves the app muted.
-  Security products may look at a process that picks another parent, so ordinary shells and CI never get there. Asking
-  Explorer through Shell COM (`IShellDispatch2.ShellExecute`) was measured as an alternative: it loses the environment
-  (`GHOSTSPAWN_HOME`), returns neither a pid nor an error, and is slower. If Explorer cannot be used (ghostspawn is
-  elevated, or no Explorer runs in the session), the watchdog stays in the caller's job.
+- The **audio watchdog** is started as a child of the user's Explorer instead (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`)
+  in two cases: where the caller's job forbids breakaway (some agent sandboxes), because a watchdog that dies too leaves
+  the app muted; and where ghostspawn itself runs inside a packaged app's container (an agent in the Claude desktop
+  app), because only a process outside of it can change the mute Windows remembers
+  ([details](#where-windows-keeps-an-apps-mute)). Security products may look at a process that picks another parent, so
+  ordinary shells and CI never get there. Asking Explorer through Shell COM (`IShellDispatch2.ShellExecute`) was
+  measured as an alternative: it loses the environment (`GHOSTSPAWN_HOME`), returns neither a pid nor an error, and is
+  slower. If Explorer cannot be used (ghostspawn is elevated, or no Explorer runs in the session), the watchdog stays in
+  the caller's job.
 - The **WPF watchdog** never uses Explorer. The WPF switch is a registry value, and a ghostspawn started inside a
   packaged app (e.g. the Claude desktop app) reads and writes the package's private copy of `HKCU`, which a process
   under Explorer does not see. If it dies with the tree, the next run repairs the switch.
 
-The audio watchdog holds the job's audio sessions (a session
-disappears with its process unless someone holds it) and waits on ghostspawn's process handle, using no CPU. When
-ghostspawn exits normally, it unmutes the sessions and then makes the watchdog let go of them, so that ghostspawn itself holds
-the sessions last; the watchdog leaves once ghostspawn has exited. When ghostspawn was killed, the watchdog ends the job if it
-still runs (the app dies muted, so nothing is heard), waits until the processes are gone, unmutes their sessions, stays until
-that is in effect, takes the app out of the journal and exits. That normally takes ~5 s, and never more than about 35 s. The
-watchdogs log to `%USERPROFILE%\.ghostspawn\watchdog.log`;
-`GHOSTSPAWN_NO_WATCHDOG=1` turns them off. If there is no watchdog, the next ghostspawn run repairs the leftovers.
+The audio watchdog holds the job's audio sessions (a session disappears with its process unless someone holds it) and
+waits on ghostspawn's process handle, using no CPU. When ghostspawn exits normally, it unmutes the sessions and then makes
+the watchdog let go of them, so that ghostspawn itself holds the sessions last; the watchdog leaves once ghostspawn has
+exited. When ghostspawn was killed, the watchdog first unmutes the copies of the app you opened around or after the kill
+(judged by the time of the kill, because on a busy machine the watchdog can be seconds late). It ends the job if it still
+runs (the app dies muted, so nothing is heard), waits until the processes are gone, unmutes their sessions, stays until
+that is in effect, takes the app out of the journal and exits. If the kill came before the watchdog was ready, no session
+is left to unmute: it then clears the remembered mute itself and waits 6.5 s for a late write of the audio service. All
+of this normally takes 5 to 7 s, and never more than about 35 s. The watchdogs log to `%USERPROFILE%\.ghostspawn\watchdog.log`; `GHOSTSPAWN_NO_WATCHDOG=1`
+turns them off. If there is no watchdog, the next ghostspawn run repairs the leftovers.
 
 ### Where Windows keeps an app's mute
 
@@ -100,12 +105,20 @@ the `HKCU\...\Audio\PolicyConfig\PropertyStore` registry key, as it is at that m
 
 - The audio service writes a changed mute there ~5 s after the change, and at once when a process dies with its session
   muted. An unmute of a dead process's session therefore takes effect ~5 s later (now and then within milliseconds).
+- There is one entry per executable **and per playback device**. ghostspawn watches every active device, so all of them are
+  covered.
 - ghostspawn also sets the value to "unmuted" itself, while it runs and before it restores. In a normal shell that takes
   effect at once, so even a kill of the whole tree (watchdog included) leaves the app unmuted.
 - Inside a packaged app (an agent in the Claude desktop app) that write ends up in the package's private copy of `HKCU`.
-  Windows never sees it, and it hides the value the audio service writes; only the time of that write stays visible.
-  There, a kill that also takes the watchdog (only possible where it had to stay in one of the caller's jobs, see above)
-  leaves the app muted until the next ghostspawn run of that app repairs it from the journal, or until you unmute it in the
+  Windows never sees it, and it hides the value the audio service writes; only the time of that write stays visible. Up to
+  0.4.3 the real value therefore stayed "muted" during the run: your own copy started muted and was only unmuted because
+  ghostspawn reacted to its session. Now the watchdog, which runs outside the container, keeps the real value at "unmuted"
+  for the apps in the run's journal entry.
+- The usual checks do not tell a process that it is in such a container: `GetCurrentPackageFullName` reports no package,
+  and registry key names look normal. So ghostspawn creates a temporary file in `%LOCALAPPDATA%` and asks for its final path,
+  which inside a container points to the package's `LocalCache` folder.
+- If no watchdog can run outside the container (`GHOSTSPAWN_NO_WATCHDOG=1`, or no usable Explorer), a kill can leave the app
+  muted until the next ghostspawn run of that app repairs it from the journal, or until you unmute it in the
   Volume mixer. `audio-test.ps1` reports a copy started before that repair as `INFO` and asserts the repair.
 
 ### Until the unmute is in effect
@@ -124,12 +137,15 @@ A copy of the app that starts in those ~5 s still starts muted. So neither ghost
   another 5 s after an app has left the journal, a mute found on it still counts as ghostspawn's.
 - **Your own copies are unmuted at once.** Whoever is waiting keeps watching for new sessions and unmutes one of the app
   that starts muted, once, unless its process belongs to a ghostspawn job. A mute you set after that is yours: it stays.
+  Every session that was not there when ghostspawn first looked at the device counts as new, whether a notification or a
+  poll found it first. Up to 0.4.3 a copy found by a poll was taken for one you had muted yourself.
 - **Exit wait:** a run whose app opened an audio session therefore takes ~5 s longer to exit. Runs whose app never played
   audio (most GUI and WebView2 apps) exit without it, and so do `-a` runs, runs you unmuted from the tray icon a while
   ago, and runs whose app another run still mutes.
 
 `audio-test.ps1` runs each section with its own copy of a small test app (`<section>_<guid>.exe`), because Windows
-remembers the mute per executable path.
+remembers the mute per executable path. `own-copy-test.ps1` covers your own copy: opened during a run, after each kind
+of kill, and on every playback device, from inside and outside a container.
 
 ## Source layout
 

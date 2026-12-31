@@ -134,7 +134,7 @@ catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
     return ExitUsage;
 }
 
-// "0.4.3+1a2b3c4": the version and the commit the build embeds, shortened (no commit when built outside a Git checkout).
+// "0.4.4+1a2b3c4": the version and the commit the build embeds, shortened (no commit when built outside a Git checkout).
 static string ShortVersion()
 {
     string full = Assembly.GetExecutingAssembly().GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "unknown";

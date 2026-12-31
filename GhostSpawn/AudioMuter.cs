@@ -23,7 +23,8 @@ namespace GhostSpawn;
 ///    the mute on the expired session usually still updates the persisted value, and no sound can leak since
 ///    the processes are already gone. Because a session can expire with its process, the persisted value itself
 ///    (see <see cref="PersistedMute"/>) is also cleared, and while ghostspawn runs it is kept at "unmuted" for apps
-///    that were unmuted before, so even a kill of every process at once (watchdog included) leaves no mute behind;
+///    that were unmuted before, so even a kill of every process at once (watchdog included) leaves no mute behind.
+///    Where ghostspawn only sees a private copy of the registry (inside an app container), its watchdog does that;
 ///  * a journal (see <see cref="AudioJournal"/>) lists apps that are muted but not yet restored. If
 ///    ghostspawn is killed before it can restore, its watchdog (see <see cref="Watchdog"/>, which runs this
 ///    class in track-only mode to hold the same sessions) restores them; failing that, the next run treats
@@ -37,8 +38,9 @@ namespace GhostSpawn;
 /// the persisted state is keyed by the session identifier (exe path + session GUID), and grouping GUIDs
 /// are already unique per process. Therefore:
 ///  * a new session outside the job, of an app ghostspawn is muting whose pre-ghostspawn state was unmuted,
-///    that starts muted is unmuted once, inside OnSessionCreated. It is never touched again, so the
-///    user can still mute it, and a process the user has muted (a muted session seen by a poll) is left alone;
+///    that starts muted is unmuted once, inside OnSessionCreated, or by the next poll if that sees it first. It is never
+///    touched again, so the user can still mute it, and a process the user has muted (a session that was muted when
+///    ghostspawn started, or that it saw unmuted before) is left alone;
 ///  * as a safeguard, after each mute ghostspawn checks the outside sessions of the same app it saw unmuted,
 ///    and unmutes any that the mute dragged along.
 /// </summary>
@@ -47,11 +49,10 @@ internal sealed partial class AudioMuter
     private static readonly Guid EventContext = new("6a1f4c3e-8b7d-4e52-9c0a-2f5d7e9b1c48"); // "ghostspawn"
     private const int SafetyPollMs = 500;
     private const int CallbackLockMs = 100;   // OnSessionCreated: longest wait for _gate before the audio thread takes over
-    private const int LateCallbackPolls = 4;   // the skipped session shows up in the next enumeration or shortly after
     private const int DeviceRefreshPolls = 4; // look for new playback endpoints every ~2 s
     private const int TrackPollMs = 5000;     // track-only (watchdog): notifications do the work, a slow poll for new devices
     private const int GuardPollMs = 250;      // while an unmute is not in effect yet: safety net behind the notifications
-    private const int JustOpenedMs = 2000;    // watchdog: a muted copy this young was not muted by the user (see StartGuarding)
+    private const int JustOpenedMs = 2000;    // watchdog: a muted copy opened this shortly before the kill was not muted by the user
     private const int CommitTimeoutMs = 8000; // the audio service commits an unmute ~5 s after it; longest wait for that
     private const int WatchdogCommitTimeoutMs = 12000; // nobody waits for the watchdog, so it can be more patient
 
@@ -65,11 +66,14 @@ internal sealed partial class AudioMuter
     // Watchdog, once its ghostspawn was killed: that run and its apps (with the time they were unmuted, 0 if not yet).
     private RunId _restoreRun;
     private volatile IReadOnlyDictionary<string, long>? _restoreApps;
+    private long _killedAt;       // when that ghostspawn was killed (UTC FILETIME)
+    private volatile Func<IEnumerable<string>>? _storeApps; // watchdog: the apps whose persisted mute it keeps off (see GuardPersisted)
+    private readonly Action<string>? _storeLog;
     private bool _guarding;       // under _gate: the run is over; every muted copy that shows up now inherited the mute
     private volatile bool _closed; // no callback may touch a session any more
     private int _letGo;           // 1: a pending LetGo
     private readonly ManualResetEventSlim _letGoDone = new(false);
-    private readonly HashSet<uint> _undecided = new();                                          // new pids whose run could not be told yet
+    private readonly HashSet<uint> _undecidedExisting = new();                                  // had a session before we looked, but could not be classified yet
     private readonly HashSet<string> _userMutedApps = new(StringComparer.OrdinalIgnoreCase);    // muted by the user while we were guarding
     private readonly ManualResetEvent _stop = new(false);
     private readonly object _gate = new();
@@ -85,7 +89,6 @@ internal sealed partial class AudioMuter
     private bool _muting;                               // under _gate: new and tracked job sessions are muted
     private bool _jobQueryFailedNoted;
     private int _pollRound;
-    private int _latePolls;   // > 0: a callback was skipped, so a session these polls see first is a new one
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private Thread? _thread;
     private nint _sinkPtr;   // our IAudioSessionNotification, as handed to the session managers
@@ -104,7 +107,9 @@ internal sealed partial class AudioMuter
         public string AppKey { get; } = appKey;
         public bool Muted { get; set; }
         public int SeenRound { get; set; }
-        public long FirstSeenMs { get; init; }
+        /// <summary>When it was opened, as far as known (UTC FILETIME): when we first saw it, or for a session that was there
+        /// before we looked, when its process started.</summary>
+        public long OpenedAt { get; init; }
     }
 
     /// <param name="job">Null only in watchdog mode, when the job was already gone.</param>
@@ -113,8 +118,14 @@ internal sealed partial class AudioMuter
     /// <param name="onJournaled">Called once, on a pool thread, after the first journal entry was written.</param>
     /// <param name="startMuted">Normal mode: false for --allow-audio. The job's sessions are then tracked but left as they
     /// are, until <see cref="RequestMuting"/> (the tray icon's toggle) turns muting on.</param>
-    public AudioMuter(JobObject? job, Action<string>? log, bool trackOnly = false, Action? onJournaled = null, bool startMuted = true)
+    /// <param name="storeApps">Watchdog mode, for a ghostspawn that only sees a private copy of the registry: the apps it mutes now.
+    /// Their persisted mute is kept off here (see <see cref="GuardPersisted"/>) until <see cref="LetGo"/>.</param>
+    /// <param name="storeLog">Where that is logged; a watchdog logs nothing else while its ghostspawn lives.</param>
+    public AudioMuter(JobObject? job, Action<string>? log, bool trackOnly = false, Action? onJournaled = null, bool startMuted = true,
+                      Func<IEnumerable<string>>? storeApps = null, Action<string>? storeLog = null)
     {
+        _storeApps = storeApps;
+        _storeLog = storeLog;
         _job = job;
         _log = log;
         _trackOnly = trackOnly;
@@ -192,10 +203,12 @@ internal sealed partial class AudioMuter
     /// Watchdog mode, as soon as ghostspawn was killed: from now on the user's own copies of <paramref name="apps"/> that
     /// start with the inherited mute are unmuted here, since ghostspawn no longer does. Returns at once.
     /// </summary>
-    public void Guard(RunId run, IReadOnlyDictionary<string, long> apps, Action<string> log)
+    /// <param name="killedAt">When that was (UTC FILETIME). On a busy machine the watchdog can be seconds late.</param>
+    public void Guard(RunId run, IReadOnlyDictionary<string, long> apps, long killedAt, Action<string> log)
     {
         _log = log;
         _restoreRun = run;
+        _killedAt = killedAt;
         _restoreApps = apps;
         _wake.Set();
     }
@@ -215,7 +228,7 @@ internal sealed partial class AudioMuter
             Marshal.Release(unknown);
 
             int polls = 0;
-            using var store = _trackOnly ? null : PersistedMute.Watcher.TryCreate();
+            using var store = _trackOnly && _storeApps is null ? null : PersistedMute.Watcher.TryCreate();
             WaitHandle[] wake = store is null ? [_stop, _wake] : [_stop, _wake, store.Changed];
             bool storeChanged = false, woken = false;
             do
@@ -228,7 +241,7 @@ internal sealed partial class AudioMuter
                     if (_restoreApps is not null) StartGuarding();
                     // A device notification or a toggle (woken) looks at the endpoints right away: a session on a device
                     // that just appeared or became the default must not wait for the next periodic refresh.
-                    bool refresh = _trackOnly || woken || polls++ % DeviceRefreshPolls == 0;
+                    bool refresh = woken || (_trackOnly ? !storeChanged || _restoreApps is not null : polls++ % DeviceRefreshPolls == 0);
                     if (refresh)
                     {
                         if (_enumerator is null)
@@ -244,9 +257,8 @@ internal sealed partial class AudioMuter
                         foreach (var m in Snapshot()) EnumerateExisting(m, "poll");
                     }
                     if (storeChanged) store!.Arm(); // before reading it, so a change made meanwhile signals again
-                    if (!_trackOnly && (storeChanged || refresh)) GuardPersisted();
+                    if (storeChanged || refresh) GuardPersisted();
                     PruneOutside();
-                    if (Volatile.Read(ref _latePolls) > 0) Interlocked.Decrement(ref _latePolls);
                 }
                 catch (Exception ex)
                 {
@@ -279,13 +291,17 @@ internal sealed partial class AudioMuter
     /// undo it, so the user's next normal start of the app would be muted. Clearing the value does not change the
     /// running (muted) sessions, and the service does not write it again unless the mute changes. Only apps that were
     /// unmuted before ghostspawn are guarded; an app the user had muted keeps its persisted mute.
+    ///
+    /// In an app container this only changes ghostspawn's private copy of the registry, which Windows never reads. There the
+    /// watchdog, which runs outside of it, does the same for the apps ghostspawn has journaled.
     /// </summary>
     private void GuardPersisted()
     {
         string[] apps;
-        lock (_gate) apps = _appOriginallyMuted.Where(kv => !kv.Value).Select(kv => kv.Key).ToArray();
+        if (_trackOnly) apps = _storeApps?.Invoke().ToArray() ?? [];
+        else lock (_gate) apps = _appOriginallyMuted.Where(kv => !kv.Value).Select(kv => kv.Key).ToArray();
         if (apps.Length == 0) return;
-        var r = PersistedMute.Unmute(apps, _log);
+        var r = PersistedMute.Unmute(apps, _log ?? _storeLog);
         if (r.Cleared > 0) PersistedCleared += r.Cleared;
     }
 
@@ -363,7 +379,7 @@ internal sealed partial class AudioMuter
 
             // GetSessionEnumerator must be called before RegisterSessionNotification, or the session
             // manager never delivers OnSessionCreated. It also catches sessions that already exist.
-            EnumerateExisting(manager, "initial enumeration");
+            EnumerateExisting(manager, InitialEnumeration);
             int hr = manager.RegisterSessionNotification(_sinkPtr);
             if (hr < 0) _log?.Invoke($"audio: RegisterSessionNotification failed 0x{hr:X8} on {Short(id)}; polling only");
             lock (_gate) _managers[id] = manager;
@@ -474,7 +490,6 @@ internal sealed partial class AudioMuter
         // has _gate may be waiting for that one. When it is busy, the audio thread enumerates the sessions right after.
         if (!Monitor.TryEnter(_gate, CallbackLockMs))
         {
-            Volatile.Write(ref _latePolls, LateCallbackPolls);
             _wake.Set();
             _log?.Invoke("audio: a new session was reported while the audio thread was busy: left to its next look");
             return;
@@ -508,7 +523,11 @@ internal sealed partial class AudioMuter
         // Fails for sessions shared by several processes: those are never ours alone.
         if (session.GetProcessId(out uint pid) != S_OK) return;
         pids ??= JobPids();
-        if (pids is null) return; // the job could not be read: classify nothing (a poll retries), never "outside"
+        if (pids is null) // the job could not be read: classify nothing (a poll retries), never "outside"
+        {
+            if (via == InitialEnumeration) lock (_gate) _undecidedExisting.Add(pid);
+            return;
+        }
         if (!pids.Contains(pid))
         {
             HandleOutside(session, pid, via);
@@ -576,16 +595,18 @@ internal sealed partial class AudioMuter
     }
 
     /// <summary>
-    /// A session of a process outside the job. A new one (notification) of an app ghostspawn is muting that
-    /// inherited the persisted mute is unmuted once; every one is remembered for <see cref="GuardOutside"/>.
+    /// A session of a process outside the job. A new one of an app ghostspawn is muting that inherited the persisted mute is
+    /// unmuted once; every one is remembered for <see cref="GuardOutside"/>. New is every session that was not there when we
+    /// first looked at its device: normally its notification comes first, but a poll can be faster, or find one whose
+    /// notification was skipped or never came. (Up to 0.4.3 a poll took such a copy for one the user had muted.)
     /// A watchdog only remembers them while its ghostspawn lives, and unmutes from <see cref="Guard"/> on.
     /// </summary>
     private void HandleOutside(IAudioSessionControl2 session, uint pid, string via)
     {
-        bool isNew = via == "notification" || (via == "poll" && Volatile.Read(ref _latePolls) > 0);
+        bool existing = via == InitialEnumeration;
         if (IsOtherRun(pid) is var other && other != false)
         {
-            if (other is null && isNew) lock (_gate) _undecided.Add(pid); // still a new session when a poll knows more
+            if (other is null && existing) lock (_gate) _undecidedExisting.Add(pid); // still not a new session when a poll knows more
             return;
         }
         session.GetSessionInstanceIdentifier(out nint instPtr);
@@ -596,6 +617,7 @@ internal sealed partial class AudioMuter
         lock (_gate)
         {
             if (_closed) return;
+            if (_muted.ContainsKey(instance)) return; // a process of the job that is just ending: the job no longer lists it
             if (expired) { _outside.Remove(instance); return; } // its process is gone; do not keep the session alive
             if (_outside.TryGetValue(instance, out var known))
             {
@@ -611,15 +633,30 @@ internal sealed partial class AudioMuter
             string appKey = AppKey(TakeString(idPtr) ?? instance);
             if (volume.GetMute(out int muted) < 0) return;
             if (muted != 0 && WaitGone(pid, 0)) return; // a process that is just ending, perhaps of a job: not a copy in use
-            var entry = new Outside(volume, pid, appKey) { Muted = muted != 0, SeenRound = _pollRound, FirstSeenMs = _clock.ElapsedMilliseconds };
+            existing |= _undecidedExisting.Contains(pid);
+            var entry = new Outside(volume, pid, appKey) { Muted = muted != 0, SeenRound = _pollRound, OpenedAt = existing ? StartOf(pid) : PersistedMute.Now() };
             _outside[instance] = entry;
-            // A new session, not one that already existed. Once the run is over, every one seen for the first time is new.
-            isNew |= _undecided.Remove(pid) || (_guarding && via != "initial enumeration");
 
             if (!entry.Muted || (_trackOnly && !_guarding)) return;
-            if (isNew && IsOurs(appKey) && !_userMutedPids.Contains(pid)) UnmuteOutside(entry);
-            else _userMutedPids.Add(pid);
+            if ((!existing || OpenedAroundKill(entry)) && IsOurs(appKey) && !_userMutedPids.Contains(pid)) UnmuteOutside(entry);
+            else LeaveMuted(entry);
         }
+    }
+
+    private const string InitialEnumeration = "initial enumeration";
+
+    /// <summary>Watchdog: the copy was opened when its ghostspawn had just been killed, or too shortly before that to be sure that
+    /// ghostspawn still unmuted it. Judged by the time of the kill, since a busy machine can start the watchdog seconds late.</summary>
+    private bool OpenedAroundKill(Outside o) => _trackOnly && _killedAt != 0 && o.OpenedAt >= _killedAt - Ms(JustOpenedMs);
+
+    /// <summary>When the process started (UTC FILETIME); 0 if that cannot be told.</summary>
+    private static long StartOf(uint pid) => ParallelRuns.StartTicks((int)pid) is { } ticks ? new DateTime(ticks, DateTimeKind.Utc).ToFileTimeUtc() : 0;
+
+    /// <summary>A muted copy outside the job that ghostspawn did not mute: the user's choice. Call under _gate.</summary>
+    private void LeaveMuted(Outside o)
+    {
+        if (_userMutedPids.Add(o.Pid) && IsOurs(o.AppKey))
+            _log?.Invoke($"audio: left pid {o.Pid} ({ShortApp(o.AppKey)}, outside the job) muted: it was muted before, by the user");
     }
 
     /// <summary>True for an app ghostspawn (or, in watchdog mode, the killed ghostspawn) muted and that was unmuted before. Call under _gate.</summary>
@@ -640,7 +677,7 @@ internal sealed partial class AudioMuter
     /// <summary>
     /// The run is over, but until Windows applies the unmute (~5 s, see <see cref="Settle"/>) a copy the user opens still
     /// starts muted: from now on, a muted session that shows up is unmuted once, however it was found. A watchdog also
-    /// takes over the copies that opened in the last moments before its ghostspawn was killed.
+    /// takes over the copies that opened in the last moments before its ghostspawn was killed, or since then.
     /// </summary>
     private void StartGuarding()
     {
@@ -654,8 +691,8 @@ internal sealed partial class AudioMuter
                 if (o.Volume.GetMute(out int muted) < 0) continue;
                 o.Muted = muted != 0;
                 if (!o.Muted) continue;
-                if (IsOurs(o.AppKey) && _clock.ElapsedMilliseconds - o.FirstSeenMs < JustOpenedMs) UnmuteOutside(o);
-                else _userMutedPids.Add(o.Pid);
+                if (IsOurs(o.AppKey) && OpenedAroundKill(o)) UnmuteOutside(o);
+                else LeaveMuted(o);
             }
         }
     }
@@ -879,14 +916,17 @@ internal sealed partial class AudioMuter
                 a.Deadline = Math.Min(a.LastDeadline, Math.Max(a.Deadline, now + Ms(CommitTimeoutMs)));
             }
         }
-        bool inEffect = !state.Muted && state.ServiceWrite >= a.Since
-            && (state.ServiceWrite >= a.Since + Ms(EarlyWriteMs) || now >= a.Since + Ms(CommitWindowMs));
+        // Nobody holds a session of the app any more (it was killed before the watchdog was ready), so the audio service has
+        // nothing to write: then the value cleared above is what counts, provided that it is the real one.
+        bool clearedDirectly = !a.Unmuted && !state.Muted && !PersistedMute.IsPrivateCopy && now >= a.Since + Ms(CommitWindowMs);
+        bool inEffect = clearedDirectly || (!state.Muted && state.ServiceWrite >= a.Since
+            && (state.ServiceWrite >= a.Since + Ms(EarlyWriteMs) || now >= a.Since + Ms(CommitWindowMs)));
         bool late = now >= a.Deadline;
         gaveUp = late && !inEffect && (state.Muted || !a.Unmuted);
         if (inEffect || late) LookForNewCopies(false); // a copy opened just before the commit may only show up now
         bool userMuted = UserMuted();
 
-        long evidence = userMuted || (late && !gaveUp) ? long.MaxValue : inEffect ? state.ServiceWrite : 0;
+        long evidence = userMuted || clearedDirectly || (late && !gaveUp) ? long.MaxValue : inEffect ? state.ServiceWrite : 0;
         var (outcome, since) = AudioJournal.Settle(run, a.App, a.Unmuted ? a.Since : 0, evidence, graceMs: userMuted ? 0 : inEffect ? 5000 : 15000);
         if (outcome == AudioJournal.Outcome.Waiting)
         {
@@ -896,6 +936,7 @@ internal sealed partial class AudioMuter
         gaveUp = false;
         if (outcome == AudioJournal.Outcome.HandedOver) LogHandover(a);
         else if (userMuted) _log?.Invoke($"audio: the user muted their own copy of {ShortApp(a.App)}: left as it is");
+        else if (clearedDirectly) _log?.Invoke($"audio: unmuted {ShortApp(a.App)}: it had no session left, so its persisted mute was cleared directly");
         else if (inEffect) _log?.Invoke($"audio: unmuted {ShortApp(a.App)}: the audio service committed the restored state after {(state.ServiceWrite - a.Since) / 10000} ms");
         else _log?.Invoke($"audio: unmuted {ShortApp(a.App)}: no commit by the audio service seen within {(now - a.Since) / 10000} ms");
         return true;
@@ -907,6 +948,8 @@ internal sealed partial class AudioMuter
 
     private void DropSessions()
     {
+        GuardPersisted(); // the last time: from here on the audio service's own writes are ghostspawn's proof
+        _storeApps = null;
         Muted[] all;
         lock (_gate) { all = _muted.Values.ToArray(); _muted.Clear(); }
         ReleaseSessions(all);

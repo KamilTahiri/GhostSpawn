@@ -23,9 +23,11 @@ namespace GhostSpawn;
 ///  * clearing the value here works at once, but only in the user's real registry. Inside an app container (an agent that
 ///    runs in the Claude desktop app) the write lands in the package's private copy: Windows never sees it, and from then on
 ///    it hides the value the service writes. The time of the service's writes stays visible there.
-/// That is why ghostspawn keeps the value of the apps it mutes at "unmuted" while it runs (outside a container this makes even
-/// a kill of every process harmless), and why it never takes its own write for proof that an unmute is in effect: it
-/// waits for the audio service's (see <see cref="Observe"/>). (An earlier note here said that newer builds keep the mute in the audio
+/// That is why ghostspawn keeps the value of the apps it mutes at "unmuted" while it runs, and why it never takes its own write
+/// for proof that an unmute is in effect: it waits for the audio service's (see <see cref="Observe"/>). Where its HKCU is a
+/// private copy (<see cref="IsPrivateCopy"/>), its audio watchdog runs outside the container and keeps the real value at
+/// "unmuted". Either way a kill of every process at once is harmless, and a copy of the app that starts at any
+/// moment of the run starts unmuted. (An earlier note here said that newer builds keep the mute in the audio
 /// service's memory. That was the container's private registry at work.)
 /// </summary>
 internal static partial class PersistedMute
@@ -34,6 +36,34 @@ internal static partial class PersistedMute
     private const string PropertySet = "{219ED5A0-9CBF-4F3A-B927-37C9E5C5F14F}";
     private const string MuteValue = "5";
     private const ushort VT_BOOL = 11;
+
+    private static readonly Lazy<bool> s_privateCopy = new(DetectPrivateCopy);
+
+    /// <summary>
+    /// True if this process runs in an MSIX app's container, so that its writes to HKCU land in a private copy the audio service
+    /// never reads. The usual checks miss it: such a process has no package identity of its own (GetCurrentPackageFullName says
+    /// "no package"), and the names of its registry keys look normal. The container redirects new files under %LOCALAPPDATA%
+    /// as well, though, and there Windows does tell where a file really is (measured 2026-12-31, Windows 11 26200).
+    /// </summary>
+    public static bool IsPrivateCopy => s_privateCopy.Value;
+
+    private static bool DetectPrivateCopy()
+    {
+        try
+        {
+            string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), $"ghostspawn-{Guid.NewGuid():N}.tmp");
+            using var file = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
+            var buffer = new char[1024];
+            uint length = GetFinalPathNameByHandleW(file.SafeFileHandle, buffer, (uint)buffer.Length, 0);
+            if (length == 0 || length > buffer.Length) return false;
+            return new string(buffer, 0, (int)length).Contains(@"\LocalCache\Local\", StringComparison.OrdinalIgnoreCase)
+                && !path.Contains(@"\LocalCache\Local\", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (IsRegistryError(ex)) { return false; }
+    }
+
+    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    private static partial uint GetFinalPathNameByHandleW(SafeFileHandle hFile, [Out] char[] lpszFilePath, uint cchFilePath, uint dwFlags);
 
     /// <param name="Cleared">Persisted mutes switched off.</param>
     /// <param name="Failed">Apps with a persisted mute that could not be switched off (or every app, if the store could not be read).</param>

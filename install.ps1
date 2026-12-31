@@ -7,7 +7,7 @@
 # the user PATH if it is not there yet. Run it again to update.
 #
 # Run as a file to pass options:
-#   powershell -ExecutionPolicy Bypass -File install.ps1 [-Version v0.4.3] [-InstallDir <dir>] [-Arch x64|arm64] [-NoPath]
+#   powershell -ExecutionPolicy Bypass -File install.ps1 [-Version v0.4.4] [-InstallDir <dir>] [-Arch x64|arm64] [-NoPath]
 # With `irm | iex`, the same options come from GHOSTSPAWN_VERSION, GHOSTSPAWN_INSTALL_DIR, GHOSTSPAWN_ARCH and
 # GHOSTSPAWN_NO_PATH=1. GITHUB_TOKEN (or GH_TOKEN) is sent to the GitHub API if set.
 param(

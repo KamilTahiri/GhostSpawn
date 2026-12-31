@@ -143,11 +143,12 @@ internal sealed unsafe class GhostSpawner
     /// Starts a detached watchdog (see <see cref="Watchdog"/>) the first time this run records state of that kind that
     /// must be undone, and waits up to 3 s until it is ready. Failures are logged, never fatal.
     ///
-    /// Both start outside the caller's job and process tree (see <see cref="DetachedProcess.StartOrphan"/>). Where the job
-    /// forbids that, the audio watchdog starts under Explorer, so that it still survives a kill of everything the caller
-    /// started: if it dies too, nothing can unmute the app. There it sees the real HKCU, while a run inside a packaged app (an agent in the
-    /// Claude desktop app) reads and writes the package's private copy. The WPF switch lives in HKCU, so it has a
-    /// watchdog of its own that stays on this run's side.
+    /// Both start outside the caller's job and process tree (see <see cref="DetachedProcess.StartOrphan"/>). The audio watchdog
+    /// starts under Explorer where the job forbids that, so that it still survives a kill of everything the caller
+    /// started, and where this run only sees a private copy of HKCU (inside a packaged app, e.g. an agent in the Claude desktop
+    /// app): the mute Windows remembers for the app is in the real one, which only a process outside can clear. The WPF
+    /// switch lives in HKCU as well, but in the copy this run's app reads, so it has a watchdog of its own that stays on this
+    /// run's side.
     /// </summary>
     private void StartWatchdog(string scope)
     {
@@ -161,17 +162,20 @@ internal sealed unsafe class GhostSpawner
                 using var readyEvent = new EventWaitHandle(false, EventResetMode.ManualReset, ready);
                 var releaseEvent = new EventWaitHandle(false, EventResetMode.ManualReset, release);
                 var releasedEvent = new EventWaitHandle(false, EventResetMode.ManualReset, release + Watchdog.ReleasedSuffix);
+                bool keepStore = scope == Watchdog.AudioScope && PersistedMute.IsPrivateCopy;
+                var explorer = scope != Watchdog.AudioScope ? ExplorerParent.Never : keepStore ? ExplorerParent.First : ExplorerParent.Fallback;
                 string exe = Environment.ProcessPath ?? throw new InvalidOperationException("own path unknown");
                 string arguments = $"--watchdog {Environment.ProcessId} {CommandLineBuilder.Quote(_jobName)} " +
-                             $"{CommandLineBuilder.Quote(ready)} {CommandLineBuilder.Quote(release)} {scope} {ParallelRuns.OwnStartTicks}";
+                             $"{CommandLineBuilder.Quote(ready)} {CommandLineBuilder.Quote(release)} {(keepStore ? Watchdog.AudioStoreScope : scope)} {ParallelRuns.OwnStartTicks}";
                 uint pid;
                 DetachedPlacement placement;
-                try { pid = DetachedProcess.StartOrphan(exe, arguments, explorerFallback: scope == Watchdog.AudioScope, out placement); }
+                try { pid = DetachedProcess.StartOrphan(exe, arguments, explorer, out placement); }
                 catch { releaseEvent.Dispose(); releasedEvent.Dispose(); throw; }
                 _watchdogs.Add(new RunningWatchdog(scope, pid, releaseEvent, releasedEvent));
                 bool ok = readyEvent.WaitOne(3000);
                 string where = placement switch
                 {
+                    DetachedPlacement.UnderExplorer when keepStore => "HKCU is a packaged app's private copy here: under Explorer",
                     DetachedPlacement.UnderExplorer => "breakaway not allowed: under Explorer",
                     DetachedPlacement.OutsideJob => "outside the caller's job and process tree",
                     _ => "breakaway not allowed: inside the caller's job",

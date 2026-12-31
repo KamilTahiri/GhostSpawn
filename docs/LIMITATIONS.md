@@ -48,6 +48,15 @@ switch. Most of these follow from the design in [ARCHITECTURE.md](ARCHITECTURE.m
 - **MessageBox and system sounds are not muted.** Windows plays `MessageBox`, `MessageBeep` and event sounds through
   the shared *System Sounds* session, which belongs to no single process. Muting it would silence the whole system,
   so ghostspawn leaves it alone. Audio played for the app by a process outside the job is not muted either.
+- **Your own copy can start muted for a moment.** Only when ghostspawn is force-killed right after the app opened its
+  audio, before its watchdog is ready (about a second). A copy of the same app you open in that gap starts muted and is
+  unmuted as soon as the watchdog is up, normally within 1 to 3 seconds. Without a watchdog
+  (`GHOSTSPAWN_NO_WATCHDOG=1`, or ghostspawn inside a packaged app's container with no usable Explorer) it can stay muted:
+  start it through ghostspawn once and let that run end, or unmute it in the Volume mixer.
+- **An app can be silent for its own reasons.** Roblox Studio, for one, mutes its engine while its window is in the
+  background, and its log of one session (December 2026) shows it staying muted after it came to the front, until its
+  window lost and regained focus. If the Volume mixer does not show the app as muted, click another window and then the
+  app.
 - **GPU-rendered windows other than WPF** may capture blank or stale, in part or as a whole. The app itself keeps
   working. See [Direct3D and OpenGL apps](#direct3d-and-opengl-apps).
 - **Console programs share ghostspawn's console.** Ctrl+C reaches both, and ghostspawn then terminates the job.

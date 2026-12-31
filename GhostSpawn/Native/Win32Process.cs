@@ -88,6 +88,11 @@ internal static unsafe partial class Win32Process
     [LibraryImport("kernel32.dll", SetLastError = true)]
     public static partial nint OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
 
+    /// <summary>Times are UTC FILETIMEs; <paramref name="exit"/> means nothing while the process runs.</summary>
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool GetProcessTimes(nint hProcess, out long creation, out long exit, out long kernel, out long user);
+
     [LibraryImport("kernel32.dll", EntryPoint = "QueryFullProcessImageNameW", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool QueryFullProcessImageName(nint hProcess, uint dwFlags, char* lpExeName, ref uint lpdwSize);
@@ -279,6 +284,10 @@ internal sealed unsafe class SuspendedProcess : IDisposable
 /// <summary>Where <see cref="DetachedProcess"/> could start a process, best first.</summary>
 internal enum DetachedPlacement { OutsideJob, UnderExplorer, CallersJob }
 
+/// <summary>When <see cref="DetachedProcess.StartOrphan"/> may make the user's Explorer the parent: never, only where the caller's
+/// job forbids breakaway, or as the first choice (to leave the caller's app container).</summary>
+internal enum ExplorerParent { Never, Fallback, First }
+
 internal static unsafe class DetachedProcess
 {
     /// <summary>First argument of the stub <see cref="StartOrphan"/> uses; the rest is the command line to start.</summary>
@@ -308,19 +317,24 @@ internal static unsafe class DetachedProcess
     /// (taskkill /T): leaving the job does not change the parent. A stub (this exe with <see cref="StubSwitch"/>) breaks
     /// away, starts the process and exits, so nothing links the process to us any more.
     ///
-    /// Only where the job forbids breakaway, and with <paramref name="explorerFallback"/>, it is started as a child of the
-    /// user's Explorer instead. That leaves the job too, but choosing another parent is what some security products
-    /// look for, so it is never the first choice. It also leaves a packaged (MSIX) caller's container: such a process
-    /// sees the real HKCU, not the package's private copy.
+    /// With <paramref name="explorer"/> it can be started as a child of the user's Explorer instead. That leaves the job too,
+    /// but choosing another parent is what some security products look for, so it is used only where the job forbids
+    /// breakaway, or where the process must leave a packaged (MSIX) caller's container: under Explorer it sees the real HKCU,
+    /// not the package's private copy.
     /// </summary>
-    public static uint StartOrphan(string exe, string arguments, bool explorerFallback, out DetachedPlacement placement)
+    public static uint StartOrphan(string exe, string arguments, ExplorerParent explorer, out DetachedPlacement placement)
     {
         string direct = $"{CommandLineBuilder.Quote(exe)} {arguments}", viaStub = $"{CommandLineBuilder.Quote(exe)} {StubSwitch} {arguments}";
+        if (explorer == ExplorerParent.First && TryStartUnderExplorer(exe, direct, null) is { } outside)
+        {
+            placement = DetachedPlacement.UnderExplorer;
+            return outside;
+        }
         placement = DetachedPlacement.OutsideJob;
         uint stub = Create(exe, viaStub, null, Win32Process.CREATE_BREAKAWAY_FROM_JOB, 0, out nint process);
         if (stub == 0 && Marshal.GetLastPInvokeError() == Win32Process.ERROR_ACCESS_DENIED)
         {
-            if (explorerFallback && TryStartUnderExplorer(exe, direct, null) is { } child)
+            if (explorer == ExplorerParent.Fallback && TryStartUnderExplorer(exe, direct, null) is { } child)
             {
                 placement = DetachedPlacement.UnderExplorer;
                 return child;
