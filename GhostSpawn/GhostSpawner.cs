@@ -15,7 +15,8 @@ internal sealed record GhostSpawnOptions(
     string? ScreenshotPath = null,
     bool AllowAudio = false,
     bool KeepGpu = false,
-    bool NoTray = false);
+    bool NoTray = false,
+    bool SoftwareRender = false);
 
 /// <summary>
 /// Runs a command on a private, never-switched-to desktop inside a kill-on-close Job Object.
@@ -73,7 +74,7 @@ internal sealed unsafe class GhostSpawner
         try
         {
             WpfRendering.RepairIfOrphaned(_options.Verbose ? Log : null);
-            if (_options.ScreenshotPath is not null && !_options.KeepGpu)
+            if (_options.SoftwareRender || (_options.ScreenshotPath is not null && !_options.KeepGpu))
                 _wpfSoftware = WpfRendering.Acquire(_options.Verbose ? Log : null); // before the command can start a WPF renderer
 
             // PID + random part: a desktop outlives its creator while any process still holds a handle to it, so a PID
@@ -99,7 +100,8 @@ internal sealed unsafe class GhostSpawner
             if (tray) TrayIcon.EnsureRunning(_options.Verbose ? Log : null);
             if (_wpfSoftware) StartWatchdog(Watchdog.WpfScope);
 
-            _process = SuspendedProcess.Start(app, commandLine, _desktop.FullName, _options.Verbose ? Log : null);
+            string? environment = _options.SoftwareRender ? SoftwareRendering.ChildEnvironment() : null;
+            _process = SuspendedProcess.Start(app, commandLine, _desktop.FullName, environment, _options.Verbose ? Log : null);
             try
             {
                 _job.Assign(_process.ProcessHandle);

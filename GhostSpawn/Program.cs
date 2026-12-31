@@ -26,6 +26,9 @@ const string Usage = """
                              switched to software rendering for the run, because their
                              GPU frames never reach a hidden desktop (blank/partial capture)
       -g, --keep-gpu         With --screenshot: leave WPF hardware rendering alone
+      -r, --software-render  Request software rendering with or without --screenshot:
+                             WPF (temporary per-user switch), WebView2/Tauri, Qt and
+                             Java2D (child environment only). Conflicts with --keep-gpu
       -a, --allow-audio      Do not mute the command's audio (muted by default; the original
                              mute state of each app is restored when ghostspawn exits). Agents:
                              only when the user asked to hear the app
@@ -63,7 +66,7 @@ if (args.Length == 7 && args[0] == "--watchdog" && int.TryParse(args[1], NumberS
 
 string? desktop = null, screenshot = null;
 TimeSpan? timeout = null;
-bool verbose = false, waitAll = false, allowAudio = false, keepGpu = false, noTray = false;
+bool verbose = false, waitAll = false, allowAudio = false, keepGpu = false, noTray = false, softwareRender = false;
 List<string>? command = null;
 
 for (int i = 0; i < args.Length; i++)
@@ -89,6 +92,9 @@ for (int i = 0; i < args.Length; i++)
             break;
         case "-g" or "--keep-gpu":
             keepGpu = true;
+            break;
+        case "-r" or "--software-render":
+            softwareRender = true;
             break;
         case "--no-tray":
             noTray = true;
@@ -118,10 +124,12 @@ for (int i = 0; i < args.Length; i++)
 }
 
 if (command is null || command.Count == 0) return Fail("no command given");
+if (softwareRender && keepGpu) return Fail("--software-render cannot be combined with --keep-gpu");
 
 try
 {
-    return new GhostSpawner(new GhostSpawnOptions(command, desktop, timeout, waitAll, verbose, screenshot, allowAudio, keepGpu, noTray)).Run();
+    return new GhostSpawner(new GhostSpawnOptions(command, desktop, timeout, waitAll, verbose, screenshot,
+        allowAudio, keepGpu, noTray, softwareRender)).Run();
 }
 catch (Win32Exception ex)
 {
@@ -134,7 +142,7 @@ catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
     return ExitUsage;
 }
 
-// "0.4.4+1a2b3c4": the version and the commit the build embeds, shortened (no commit when built outside a Git checkout).
+// "0.5.0+1a2b3c4": the version and the commit the build embeds, shortened (no commit when built outside a Git checkout).
 static string ShortVersion()
 {
     string full = Assembly.GetExecutingAssembly().GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "unknown";

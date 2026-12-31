@@ -119,7 +119,12 @@ $journal = Join-Path $home_ 'audio-journal.json'
 $silence = (Resolve-Path "$PSScriptRoot\fixtures\play-silence.ps1").Path
 function MuteOf([uint32]$procId) { @([GhostSpawnTests.AudioSessions]::List() | Where-Object { $_.Pid -eq $procId } | ForEach-Object { $_.Muted }) }
 function Wait-Muted([uint32]$procId) { for ($i = 0; $i -lt 80; $i++) { $m = MuteOf $procId; if ($m -contains $true) { return $m }; Start-Sleep -Milliseconds 50 }; @() }
-function Watchdogs { @(Get-CimInstance Win32_Process -Filter "Name='ghostspawn.exe'" | Where-Object { $_.CommandLine -match '--watchdog' }) }
+function Watchdogs {
+    $owners = @($runs + $audio | ForEach-Object { $_.Proc.Id })
+    @(Get-CimInstance Win32_Process -Filter "Name='ghostspawn.exe'" | Where-Object {
+        $_.CommandLine -match '--watchdog (\d+) ' -and $owners -contains [int]$Matches[1]
+    })
+}
 function JournalPids { if (Test-Path $journal) { @((Get-Content $journal -Raw | ConvertFrom-Json).entries | ForEach-Object { $_.pid }) } else { @() } }
 
 $audio = @(

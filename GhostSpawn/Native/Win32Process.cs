@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace GhostSpawn.Native;
 
-/// <summary>Raw kernel32 process, handle and console imports.</summary>
+/// <summary>Raw process, handle and console imports.</summary>
 internal static unsafe partial class Win32Process
 {
     public const uint CREATE_SUSPENDED = 0x00000004;
@@ -73,6 +73,19 @@ internal static unsafe partial class Win32Process
         char* lpApplicationName, char* lpCommandLine, nint lpProcessAttributes, nint lpThreadAttributes,
         [MarshalAs(UnmanagedType.Bool)] bool bInheritHandles, uint dwCreationFlags, nint lpEnvironment,
         char* lpCurrentDirectory, STARTUPINFOEXW* lpStartupInfo, PROCESS_INFORMATION* lpProcessInformation);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    public static partial char* GetEnvironmentStringsW();
+
+    [LibraryImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool FreeEnvironmentStringsW(char* block);
+
+    [LibraryImport("shell32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    public static partial char** CommandLineToArgvW(string commandLine, out int count);
+
+    [LibraryImport("kernel32.dll")]
+    public static partial nint LocalFree(nint memory);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -166,7 +179,8 @@ internal sealed unsafe class SuspendedProcess : IDisposable
     /// Only the three standard handles are inherited (PROC_THREAD_ATTRIBUTE_HANDLE_LIST), so no other
     /// inheritable handle of this process leaks into the child tree.
     /// </summary>
-    public static SuspendedProcess Start(string? applicationName, string commandLine, string desktop, Action<string>? log)
+    public static SuspendedProcess Start(string? applicationName, string commandLine, string desktop,
+        string? environment, Action<string>? log)
     {
         // Inheritable duplicates of our std handles. Duplicating (instead of flipping HANDLE_FLAG_INHERIT
         // on the originals) leaves our own handles untouched, and gives three distinct values even when
@@ -220,8 +234,9 @@ internal sealed unsafe class SuspendedProcess : IDisposable
             bool ok;
             fixed (char* app = applicationName)
             fixed (char* cmd = cmdBuffer)
+            fixed (char* env = environment) // null keeps normal inheritance
             {
-                ok = Win32Process.CreateProcess(app, cmd, 0, 0, bInheritHandles: inheritCount > 0, flags, 0, null, &si, &pi);
+                ok = Win32Process.CreateProcess(app, cmd, 0, 0, bInheritHandles: inheritCount > 0, flags, (nint)env, null, &si, &pi);
             }
             if (!ok) throw Win32Error.Last($"CreateProcessW({applicationName ?? "<search>"}, \"{commandLine}\")");
 

@@ -14,13 +14,14 @@ ghostspawn [options] -- <command> [args...]
 | `-t`, `--timeout <sec>` | Kill the whole process tree after `<sec>` seconds (exit code `124`). Always set one for apps that do not exit on their own. |
 | `-w`, `--wait-all` | Wait until every process in the tree has exited, not just the main one. Needed for launcher stubs (Windows 11 `notepad.exe`) and `cmd /c start app.exe`. |
 | `-s`, `--screenshot <png>` | Just before the processes are killed, save the hidden desktop as a PNG: every visible window, composited in Z-order. |
-| `-g`, `--keep-gpu` | With `--screenshot`: leave WPF hardware rendering on (see [WPF apps](LIMITATIONS.md#wpf-apps-and-gpu-rendering)). |
+| `-g`, `--keep-gpu` | Leave WPF's rendering setting alone when taking a screenshot. |
+| `-r`, `--software-render` | Request [software rendering](#software-rendering) for WPF, WebView2/Tauri, Qt and Java2D, with or without a screenshot. |
 | `-a`, `--allow-audio` | Do not mute the command's audio (muted by default); the tray icon can still mute it live. |
 | `--no-tray` | Do not show the [tray icon](#tray-icon) for this run (`GHOSTSPAWN_NO_TRAY=1` does the same for every run). |
 | `-v`, `--verbose` | Log the Win32 calls, desktop name, PIDs, windows on the hidden desktop, audio and cleanup steps to stderr. |
 | `-d`, `--desktop <name>` | Desktop name (default `GhostSpawn_<pid>_<guid>`, unique per run); an existing desktop with that name is reused, so parallel runs must not pass the same name. |
 | `-h`, `--help` | Show help. |
-| `-V`, `--version` | Print the version and the commit it was built from, e.g. `ghostspawn 0.4.4+1a2b3c4`, and exit with `0`. (Lowercase `-v` is `--verbose`.) |
+| `-V`, `--version` | Print the version and the commit it was built from, e.g. `ghostspawn 0.5.0+1a2b3c4`, and exit with `0`. (Lowercase `-v` is `--verbose`.) |
 
 If you leave out `--`, the first argument that is not an option starts the command.
 
@@ -32,6 +33,35 @@ If you leave out `--`, the first argument that is not an option starts the comma
 | `124` | `--timeout` reached |
 | `130` | Ctrl+C, Ctrl+Break, the console window was closed, or *Stop* in the [tray icon](#tray-icon) |
 | `125` | ghostspawn itself failed (bad arguments, a Win32 error) |
+
+## Software rendering
+
+If a window captures white or only part of its content appears, try the same command with `-r`.
+
+```powershell
+ghostspawn -t 10 --software-render -s app.png -- .\MyApp.exe
+```
+
+`--screenshot` alone still switches only WPF to software rendering. Use `--keep-gpu` to skip that switch.
+`--software-render` also works without `--screenshot`, for example when a test takes its own screenshots.
+Combining `--software-render` and `--keep-gpu` is a usage error (exit `125`).
+
+Only the command and children that inherit its environment receive the following settings. GhostSpawn leaves
+the calling shell and the user and system environments unchanged.
+
+| Framework | Environment variable | Change |
+|---|---|---|
+| WebView2, including Tauri on Windows | `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` | Append missing `--disable-gpu` and `--disable-gpu-compositing` switches |
+| Qt WebEngine | `QTWEBENGINE_CHROMIUM_FLAGS` | Append `--disable-gpu` if missing |
+| Qt OpenGL | `QT_OPENGL` | Default to `software` |
+| Qt Quick / QML | `QT_QUICK_BACKEND` | Default to `software` |
+| Qt Quick with a hardware interface (RHI) | `QSG_RHI_PREFER_SOFTWARE_RENDERER` | Default to `1` |
+| Java2D (AWT/Swing) | `J2D_D3D` | Default to `false` |
+
+Existing single-value settings take precedence. Browser arguments keep their original quoting and order.
+**WPF is the exception to child-only scope.** Its [temporary per-user switch](LIMITATIONS.md#wpf-apps-and-gpu-rendering)
+can affect other WPF apps started during the run. See [rendering limits](LIMITATIONS.md#software-rendering-coverage)
+for GPU-dependent content, native games and standalone browsers.
 
 ## Warnings
 

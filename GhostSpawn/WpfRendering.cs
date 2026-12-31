@@ -6,7 +6,7 @@ using Microsoft.Win32;
 namespace GhostSpawn;
 
 /// <summary>
-/// Makes WPF apps render in software while a --screenshot run is active.
+/// Makes WPF apps render in software during --screenshot and --software-render runs.
 ///
 /// Hardware-rendered WPF (Direct3D 9) presents its frames in a way that never reaches the redirection surface
 /// of a window on a desktop that is not shown: PrintWindow, BitBlt and even the app's own window DC return a blank
@@ -57,7 +57,7 @@ internal static class WpfRendering
         // Journal first: if ghostspawn dies between the two writes, the next run still knows what to put back.
         Write(new Journal { Original = current as int?, Owners = [me] });
         key.SetValue(ValueName, 1, RegistryValueKind.DWord);
-        log?.Invoke($"wpf: set HKCU\\{KeyPath}\\{ValueName}=1 for this run (was {(current is null ? "not set" : current)}; --keep-gpu to disable)");
+        log?.Invoke($"wpf: set HKCU\\{KeyPath}\\{ValueName}=1 for this run (was {(current is null ? "not set" : current)})");
         return true;
     }, onError: false);
 

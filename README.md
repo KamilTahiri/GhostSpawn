@@ -16,7 +16,7 @@ that runs your app to check its work. `ghostspawn` gives the command its own pri
 - **No leftovers.** The whole process tree runs in a kill-on-close Job Object, so it dies when `ghostspawn` exits,
   even if `ghostspawn` itself is killed.
 - **Screenshots.** `--screenshot` saves the hidden desktop as a PNG before the processes are killed, with exact
-  colours. Every window is drawn in Z-order, dialogs on top.
+  colours. Every window is drawn in Z-order, dialogs on top. For blank windows, try [`--software-render`](docs/USAGE.md#software-rendering).
 - **Silent by default.** Audio from the command is muted, and the original mute state of each app is restored afterwards.
 - **A tray icon while it runs.** A small ghost in the notification area lists the active runs with a live timer, and
   mutes, unmutes or stops any of them cleanly. It exists only while something runs.

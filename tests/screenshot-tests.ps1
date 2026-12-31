@@ -3,7 +3,7 @@
 #     the PNG must contain both colours exactly (no dimming, no alpha darkening).
 #  2. Popups: a #0000FF WinForms window with an owned MessageBox; the dialog must be composited on top.
 #  3. Wide WPF window (5 columns, edge markers): nothing cropped or blank, WPF render switch restored.
-#  4. Hard-killed --screenshot run: the next ghostspawn run restores the WPF render switch.
+#  4. Hard-killed --screenshot and --software-render runs: watchdog and next-run WPF repair.
 param(
     [string]$Exe = "$PSScriptRoot\..\GhostSpawn\bin\Release\net10.0\win-x64\ghostspawn.exe",
     [switch]$KeepImages
@@ -87,13 +87,17 @@ Check ((WpfSwitch) -eq $wpfBefore -and -not (Test-Path $wpfJournal)) "wide: WPF 
 # --- 4. ghostspawn hard-killed during a --screenshot run ----------------------------------------------
 if ($wpfBefore -eq 1) { 'SKIP wpf repair: DisableHWAcceleration is already 1 for this user (ghostspawn leaves it alone)' }
 else {
-    # 4a. its watchdog restores the switch right away
-    $g = Start-Process $Exe -ArgumentList @('-v', '-t', '30', '-s', "`"$work\killed-wd.png`"", '--', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$wide`"") -NoNewWindow -PassThru -RedirectStandardError "$work\kw.err" -RedirectStandardOutput "$work\kw.out"
-    for ($i = 0; $i -lt 50 -and -not (Select-String -Path "$work\kw.err" -Pattern 'watchdog pid \d+ started.*ready' -Quiet -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 100 }
-    Check ((WpfSwitch) -eq 1 -and (Test-Path $wpfJournal)) 'wpf watchdog: switch set and watchdog ready while the --screenshot run is active'
-    Stop-Process -Id $g.Id -Force; Start-Sleep -Milliseconds 1500
-    Check ((WpfSwitch) -eq $wpfBefore -and -not (Test-Path $wpfJournal)) "wpf watchdog: 1.5 s after TerminateProcess(ghostspawn) the switch is restored ('$(WpfSwitch)') and the journal removed"
-    Check (@(Get-CimInstance Win32_Process -Filter "Name='ghostspawn.exe'" | Where-Object { $_.CommandLine -match '--watchdog' }).Count -eq 0) 'wpf watchdog: no watchdog process left'
+    # 4a. The same watchdog protects both the implicit and explicit WPF switch.
+    foreach ($option in @("-s `"$work\killed-wd.png`"", '--software-render')) {
+        $arguments = @('-v', '-t', '30', $option, '--', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$wide`"")
+        $g = Start-Process $Exe -ArgumentList $arguments -NoNewWindow -PassThru -RedirectStandardError "$work\kw.err" -RedirectStandardOutput "$work\kw.out"
+        $ready = 'watchdog pid \d+ started for WPF render switch .*, ready$'
+        for ($i = 0; $i -lt 50 -and -not (Select-String -Path "$work\kw.err" -Pattern $ready -Quiet -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 100 }
+        Check ($i -lt 50 -and (WpfSwitch) -eq 1 -and (Test-Path $wpfJournal)) "wpf watchdog: switch set and watchdog ready ($option)"
+        Stop-Process -Id $g.Id -Force; Start-Sleep -Milliseconds 1500
+        Check ((WpfSwitch) -eq $wpfBefore -and -not (Test-Path $wpfJournal)) "wpf watchdog: switch restored and journal removed after hard kill ($option)"
+        Check (@(Get-CimInstance Win32_Process -Filter "Name='ghostspawn.exe'" | Where-Object { $_.CommandLine -match "--watchdog $($g.Id) " }).Count -eq 0) "wpf watchdog: no watchdog left for pid $($g.Id)"
+    }
 
     # 4b. without a watchdog, the next run repairs the switch
     $env:GHOSTSPAWN_NO_WATCHDOG = '1'

@@ -13,7 +13,9 @@ user-facing behaviour is in [USAGE.md](USAGE.md); the limits that follow from th
    No crash dialog can wait for a click that nobody can give.
 3. **Process.** `CreateProcessW(CREATE_SUSPENDED)` with `lpDesktop = "WinSta0\GhostSpawn_<pid>_<guid>"`. The std handles are
    passed with `STARTF_USESTDHANDLES` and restricted with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, so no other
-   ghostspawn handle leaks into the child tree.
+   ghostspawn handle leaks into the child tree. With [`--software-render`](USAGE.md#software-rendering), only this
+   call receives a modified Unicode environment block. The launcher, tray helper and watchdogs keep their own
+   environment. All other launches use normal inheritance.
 4. **Assign, then resume.** `AssignProcessToJobObject` runs before `ResumeThread`, so the child can't start a
    grandchild outside the job. Children inherit both the job and the desktop.
 5. **Wait and clean up.** ghostspawn waits for the process, the timeout or a console event. Then it takes the
@@ -154,7 +156,8 @@ of kill, and on every playback device, from inside and outside a container.
 | `GhostSpawn/Program.cs` | Argument parsing and usage; maps exceptions to exit code 125 |
 | `GhostSpawn/GhostSpawner.cs` | Orchestration, the console control handler, PATH/PATHEXT resolution and argument quoting |
 | `GhostSpawn/Screenshot.cs` | Z-order composite of the hidden desktop and the PNG encoder |
-| `GhostSpawn/WpfRendering.cs` | WPF software rendering for `--screenshot` runs (per-user switch, journal, crash repair) |
+| `GhostSpawn/SoftwareRendering.cs` | Child environment and browser switch merging for `--software-render` |
+| `GhostSpawn/WpfRendering.cs` | WPF software rendering for `--screenshot` and `--software-render` (per-user switch, journal, crash repair) |
 | `GhostSpawn/AudioMuter.cs` | Core Audio session muting, restore and journal |
 | `GhostSpawn/PersistedMute.cs` | Reads and clears the per-app mute Windows persists in the `PropertyStore` registry key |
 | `GhostSpawn/Watchdog.cs` | Detached `--watchdog` helper that undoes a killed run's changes |
